@@ -1,328 +1,107 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# Strata（DS41 × RTX 4090D + Ryzen 9 9950X 定制裁切分支）
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+本分支（`trim/ds41-4090d-9950x`）基于你的 Fork [`OuYangxin12/Strata`](https://github.com/OuYangxin12/Strata)（`main` 基线提交 `b931c30`，保持未改动）定向裁切而来，专为以下单一目标环境打造：
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+- **模型**：**DeepSeek-V4.1-Flash-1214**（`strata-dsv41`，100% cleanroom，零 `ggml` / `llama.cpp` 依赖）
+- **硬件**：**NVIDIA RTX 4090D（Ada Lovelace, `sm_89`, 24 GB VRAM）+ AMD Ryzen 9 9950X（16 核原生 AVX-512）+ 64 GB DDR5 + NVMe SSD**
+- **服务层**：保留精简版 **Python API 服务**（兼容 OpenAI `/v1/chat/completions`、`/v1/responses`、Anthropic `/v1/messages`、DSML 工具调用、Vision 与 `/health` / `/v1/telemetry`）
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+---
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+## 一、Windows 11 原生 vs WSL2 选型结论
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+**结论：强烈推荐直接使用原生 Windows 11，WSL2 仅作备选。**
 
-## Models
+基于本仓库真实源码的三点工程依据：
 
-<details>
-<summary><img src="docs/media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+1. **Engram NVMe I/O 在 Windows 上有专属深度优化**：查看 [`engine/src/dsv41/ds4_engram_io.hpp`](engine/src/dsv41/ds4_engram_io.hpp)，Windows 分支专门实现了基于 **IOCP + `FILE_FLAG_OVERLAPPED`（高达 128 深度并行队列）的无缓冲 NVMe 批量异步读取**，直接吃满 PCIe NVMe 带宽；WSL2 若把模型放在 Windows 盘（`/mnt/d/...`），经 9P 协议虚拟化会出现严重延迟劣化，即便放在 VHDX 里也多了一层虚拟块设备开销。
+2. **完整的 64 GB 系统内存可用**：DS41 主体量化文件（如 `IQ1_S` 96.71 GiB）需要尽可能多的系统 RAM 做专家驻留与页缓存，原生 Windows 11 直接调度全部物理内存；WSL2 默认有 VM 内存上限且存在宿主机/虚拟机双层页缓存竞争。
+3. **WSL2 的 GPU 并不比原生更快**：WSL2 通过 `/dev/dxg` 走 Windows WDDM 驱动转发 CUDA 调用，并不能绕过 WDDM 切换成本，反而多了一层虚拟机边界。
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+> **什么时候选 WSL2？** 仅当你特别想用 GCC/Linux 调试工具（或跑纯 Linux 侧 CI/脚本）时使用本仓库附带的 `./build_wsl2_4090d.sh`。若在 WSL2 跑真模型，务必将模型放在 WSL2 原生 ext4 文件系统（而非 `/mnt/c`），并在 `%UserProfile%\.wslconfig` 中提高 `memory=` 上限（如 `48GB`）。
 
-Built-in companions: **DSpark-3 MoE drafter** (7.92 GiB, adaptive on by default), **Engram table** (IQ4\_NL GGUF 103.0 GiB, Q8\_0 GGUF, or official 1214 MXFP8 safetensors 189.1 GiB), and **Vision** (`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB).
+---
 
-Runs directly from GGUF on **12 GiB+ graphics cards** across NVIDIA, AMD, Intel Arc, and Apple Silicon with automatic RAM overflow and a hot-expert VRAM pool.
+## 二、裁切成果清单
 
-[DeepSeek-V4.1-Flash-1214 model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+全仓库从 **10,409 个文件** 精简至 **268 个核心文件**（砍掉约 **97.4%** 无关代码）：
 
-</details>
+- **保留**：
+  - `engine/src/dsv41/`（移除 `hip/`、`metal/`、`sycl/`、`ds4_os_apple.h`、`ds4_iq_hip_r/s.inc`、`dsv41_multivendor.cmake` 与旧 `CMakeLists.txt`；保留 `ds4_iq_hip.inc` 仅用于满足 `ds4_iq.cu` 内部受 `#if defined(STRATA_USE_HIP)` 保护的 `#include`）
+  - `engine/src/quant/`（仅保留 x86-64 AVX/AVX2/AVX-512，移除 `arm/`）
+  - `engine/src/platform/io_priority.cpp` 及 18 个 DS41 精确依赖头文件
+  - `engine/tests/dsv41/`（保留 `ds4_q10_test.cpp`、`ds4_mv_arch_test.cpp`、`ds4_engram_overlapped_test.cpp`、`ds4_q10_cuda_test.cu`）
+  - `engine/cmake/strata-utf8.manifest`（确保 Windows 11 下中文/UTF-8 模型路径正常打开）
+  - `terminal/serve/`（64 个传递依赖 `.py` 模块 + `chat_template.jinja` + `fixtures/deepseek41/chat_template.jinja` + DS41 测试 `test_dsv41_1214.py` / `test_dsv41_parallel.py`）
+  - `terminal/strata_control/`（85 个精确传递依赖 `.py` 模块 + `update_keys.json`）
+  - `terminal/tools/`（按需保留 `strata_tokenizer.py`、`gguf_reader.py` 以满足 `PromptEncoder`、GGUF/HF tokenizer 提取与 `gguf_preflight.py` 依赖）
+  - `terminal/strata_cli/`（按需保留 `__init__.py`、`client.py` 以满足 `/v1/telemetry` 端点所需的 `normalize_legacy`）
+  - 新增：`engine/CMakeLists.txt`（单入口锁定 `sm_89`、`CMAKE_CUDA_STANDARD 20` 与 MSVC `-Xcompiler=/utf-8`）、`build_win11_4090d.ps1`、`build_wsl2_4090d.sh`、`serve_ds41.py`
+- **已完全移除**：`app/`（Tauri + Node/React 桌面端）、`docs/`、`tools/`、`engine/metal/`、`engine/sycl/`、`engine/spark/`、`engine/third_party/`、所有其他模型家族（Qwen/NemoChonk/Inkling/Ling/Hy4/Glimmer）、`terminal/strata_cli/` 其余 CLI 子命令、`terminal/tools/` 其余工具脚本、`terminal/serve/web/`、`ggml`/`llama.cpp` 相关内容。
 
-<details>
-<summary><img src="docs/media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
+---
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | GSQ-RCO IQ2\_XS (10.23 GiB), IQ2\_S (10.99 GiB), IQ3\_XXS (11.76 GiB), IQ3\_S (12.52 GiB) |
-| **Unsloth** | NVFP4 (15.24 GiB), UD-Q4\_K\_XL (14.61 GiB), UD-IQ4\_XS, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0, BF16 |
-| **Meta** | INT4-Q4\_K (14.61 GiB) |
+## 三、RTX 4090D (24 GB) + 9950X + 64 GB DDR5 推荐模型组合
 
-Built-in sidecars: **DFlash-2 drafter** (1.53 GiB) and **Vision** (1.91 GiB).
+针对你的显存（24 GB）、内存（64 GB）与 Zen 5 AVX-512 配置，建议首选 **ISTA-DASLab GSQ-RCO** 版本：
 
-Fits 11–32 GiB graphics cards across NVIDIA, AMD, Intel Arc, and Apple Silicon, and starts on smaller cards with RAM overflow.
+- **主模型**：`DeepSeek-V4.1-Flash-1214 IQ1_S`（1.50 bpw，约 96.71 GiB）— 24 GB 显存作为热专家池 + 64 GB 内存承载剩余热专家 + NVMe 流式溢出
+- **Engram 查找表**：`IQ4_NL GGUF`（约 103.0 GiB）— 放在最快 PCIe 4.0/5.0 NVMe SSD 上，由 Windows IOCP 批量异步预读
+- **推测解码草稿器**：`DSpark-3 MoE drafter`（约 7.92 GiB，默认自适应开启）
+- **视觉编码器（可选）**：`mmproj-Q8_0`（0.48 GiB），24 GB 显存默认启用 `--vision-mode gpu`
 
-[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+---
 
-</details>
+## 四、Windows 11 原生快速上手（3 步）
 
-<details>
-<summary><img src="docs/media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
+### 前置依赖
+- Visual Studio 2022（含「使用 C++ 的桌面开发」工作负载）
+- CUDA Toolkit 12.x 或 13.x（确保 `nvcc` 在 `PATH` 中）
+- CMake ≥ 3.24、Python 3.10+（推荐 3.12）
 
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Ultra** | 47.22 GiB | Full quality (47 GiB VRAM + RAM) |
-| **Strata Compact** | 35.53 GiB | Smaller setups (40 GiB VRAM + RAM) |
-
-Optional sidecars: **DMTP-5 drafter** (1.00 GiB) and **Vision** (1.62 GiB).
-
-Starts on an 8 GiB graphics card with RAM or SSD overflow, and runs faster with more memory.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [Engine guide](docs/NEMOCHONK.md)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
-
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
-
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
-
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
-
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
-
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
-
-The number in the name is the RAM the pack is made for.
-
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/ling.svg" width="22" alt="" align="middle"> &nbsp;<b>Ling 3.2 Air</b></summary>
-
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **SQ-96** | 80.88 GiB | 96 GiB+ RAM or 128 GiB unified memory |
-
-Optional sidecars: **MTP drafter** (0.92 GiB) and **Vision** (0.81 GiB).
-
-One pack runs on every supported computer, placing experts on the graphics card, in RAM, or on the SSD as needed.
-
-[Ling-3.2-Air packs on Hugging Face](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
-
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
-
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.41-windows-x64-setup.exe` · `Strata-0.2.41-linux-x86_64.AppImage` · `Strata-0.2.41-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
-```
-
-**Windows PowerShell**
-
+### 1. 拉取裁切分支并编译 `strata-dsv41.exe`
 ```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+git fetch origin
+git checkout trim/ds41-4090d-9950x
+.\build_win11_4090d.ps1
+```
+*(如需同时编译并运行宿主/IOCP/CUDA 单测，加 `-BuildTests`。)*
+
+编译产物：`build-win11\Release\strata-dsv41.exe`（仅包含 `sm_89`，编译速度极快）。
+
+### 2. 安装精简 Python 依赖并先做无权重接口测试
+```powershell
+pip install -r terminal\requirements.txt
+python serve_ds41.py --mock --port 8080
+```
+另开终端验证：
+```powershell
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"你好"}]}'
 ```
 
-On Windows, open a new terminal afterwards. Then:
-
-```sh
-strata launch
+### 3. 启动真模型 API 服务
+```powershell
+python serve_ds41.py `
+  --model D:\models\DeepSeek-V4.1-Flash-1214-IQ1_S.gguf `
+  --engram D:\models\engram-IQ4_NL.gguf `
+  --dspark D:\models\dspark-3.gguf `
+  --mmproj D:\models\mmproj-Q8_0.gguf `
+  --vision-mode gpu `
+  --host 127.0.0.1 --port 8080
 ```
+*(先加 `--dry-run` 可预览生成的 `strata-dsv41.json` 与启动命令。)*
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+> **WSL2 / Linux 备选构建**：`./build_wsl2_4090d.sh`（产物在 `build-wsl2/strata-dsv41`）。
 
-</details>
+---
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+## 五、已验证与待实机验证范围
 
-<a id="build-from-source"></a>
-
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
-
-<a id="what-you-need"></a>
-
-## Hardware
-
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** · Windows & Linux | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **NVIDIA GTX 10 (Pascal), Tesla P40, Tesla V100** · Windows & Linux | [Older NVIDIA GPUs](docs/OLDER_GPUS.md) · [V100](docs/NVIDIA_V100.md) |
-| **AMD Radeon RX 9060 / 9070 & AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows & Linux | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows & Linux | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **AMD Ryzen AI Max · Strix Halo** · Windows & Linux | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **Intel Arc Pro B70 / B-Series** · [Maxsun](https://www.maxsun.com/) · Windows & Linux | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** · macOS | [Mac setup](docs/MAC.md) |
-| **NVIDIA DGX Spark** · Linux ARM64 | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-
-<a id="using-it"></a>
-
-## Tools
-
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
-
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.maxsun.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/maxsun-logo-white.png"><img src="docs/media/sponsors/maxsun-logo-color.png" alt="Maxsun" title="Maxsun" width="140" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
-<a href="https://github.com/dronemapper-io"><img src="https://images.weserv.nl/?url=github.com/dronemapper-io.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="dronemapper-io" title="dronemapper-io"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
-<a href="https://github.com/gladkos"><img src="https://images.weserv.nl/?url=github.com/gladkos.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="gladkos" title="gladkos"></a>
-<a href="https://github.com/rafaelcpalmeida"><img src="https://images.weserv.nl/?url=github.com/rafaelcpalmeida.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rafaelcpalmeida" title="rafaelcpalmeida"></a>
-<a href="https://github.com/sourcy"><img src="https://images.weserv.nl/?url=github.com/sourcy.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="sourcy" title="sourcy"></a>
-<a href="https://github.com/Airton2Junior"><img src="https://images.weserv.nl/?url=github.com/Airton2Junior.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Airton2Junior" title="Airton2Junior"></a>
-<a href="https://github.com/Pyros32"><img src="https://images.weserv.nl/?url=github.com/Pyros32.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Pyros32" title="Pyros32"></a>
-<a href="https://github.com/estokes"><img src="https://images.weserv.nl/?url=github.com/estokes.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="estokes" title="estokes"></a>
-<a href="https://github.com/dauphinas365"><img src="https://images.weserv.nl/?url=github.com/dauphinas365.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dauphinas365" title="dauphinas365"></a>
-<a href="https://github.com/deepthinker2001"><img src="https://images.weserv.nl/?url=github.com/deepthinker2001.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="deepthinker2001" title="deepthinker2001"></a>
-<a href="https://github.com/Baztan64"><img src="https://images.weserv.nl/?url=github.com/Baztan64.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Baztan64" title="Baztan64"></a>
-<a href="https://github.com/GillesN-68"><img src="https://images.weserv.nl/?url=github.com/GillesN-68.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="GillesN-68" title="GillesN-68"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+- **✅ 已在远端 Linux VM 验证**：
+  - 全量 C++ / CUDA / `.cuh` / `.inc` 头文件依赖闭合审计（0 缺失）
+  - `engine/CMakeLists.txt` 宿主库编译（`STRATA_ENABLE_CUDA=OFF`：`strata_quant` + `strata_dsv41_host` + `ds4_q10_test` + `ds4_mv_arch_test` CTest 通过）
+  - Python 语法检查、传递导入闭合、DS41 单测（`test_dsv41_1214.py`、`test_dsv41_parallel.py` 13/13 通过）以及 `serve_ds41.py --mock` 实时 HTTP 验证（`/health`、`/v1/telemetry`、OpenAI `/v1/chat/completions`、Anthropic `/v1/messages` 均为 HTTP 200）
+- **⚠️ 需在你的 Windows 11 + RTX 4090D 实机验证**：
+  - `nvcc` CUDA `sm_89` 编译与链接（远端 VM 无 NVIDIA GPU / CUDA Toolkit）
+  - `ds4_q10_cuda_test.exe` CUDA 测试、`ds4_engram_overlapped_test.exe` Windows IOCP 测试与真实 DS41 模型权重加载推理
