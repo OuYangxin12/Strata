@@ -1,0 +1,33 @@
+# Lite 的真实请求路径
+
+当前导读对应 `1c79a1410faca652fe6fc78650ff41b8bc50fede`。从 [main](../engine/src/program/generate.cpp#L3677) 起读。之前的 [完整分区表](GENERATE_LITE.md) 保留旧版行号，适合与历史版本对照。
+
+| 阅读顺序 | 对象和位置 | 带着什么问题读 |
+|---|---|---|
+| 1 | [Options](../engine/src/program/generate.cpp#L797) 和 [参数解析](../engine/src/program/generate.cpp#L3840) | 启动选项来自哪里？为什么 --serve 收到 GEN 才有真实提示词？ |
+| 2 | [ModelGeometry](../engine/src/program/generate.cpp#L5605) | 编译时的形状怎样约束 GGUF 和执行器？ |
+| 3 | [FileExpertSource](../engine/src/program/generate.cpp#L9569) → [ExpertCache](../engine/src/program/generate.cpp#L10058) → [Drive](../engine/src/program/generate.cpp#L11483) | 专家在哪里？缓存未命中时由谁获取？ |
+| 4 | [服务作用域](../engine/src/program/generate.cpp#L13781) → [Verifier](../engine/src/program/generate.cpp#L14762) → [win_pool_fn](../engine/src/program/generate.cpp#L15377) | 单卡也用 drive_pool_multi。回调和传给它的对象必须匹配 |
+| 5 | [adapt_tick](../engine/src/program/generate.cpp#L18013) 和 [StdinShared](../engine/src/program/generate.cpp#L18202) | 后台交换和 STOP 怎样跨越计算步骤？ |
+| 6 | [READY](../engine/src/program/generate.cpp#L18643) → [请求循环](../engine/src/program/generate.cpp#L23206) → [GEN](../engine/src/program/generate.cpp#L23674) | 哪些变量由同一进程复用？哪些在下一条请求重建？ |
+| 7 | [sp.run](../engine/src/program/generate.cpp#L27012) → [Prefill::run](../engine/src/prefill/prefill.cpp#L13629) | q 和 r 限定哪段输入？前缀复用和长输入分块为什么会改变执行路径？ |
+| 8 | [Decode 循环](../engine/src/program/generate.cpp#L30243) → [ver.run](../engine/src/program/generate.cpp#L30945) → [Verifier::run](../engine/src/core/verify.cpp#L6666) | 为什么无 MTP 的请求也要调用验证器？ |
+| 9 | [emit_token](../engine/src/program/generate.cpp#L31206) → [DONE](../engine/src/program/generate.cpp#L31854) → [统计](../engine/src/program/generate.cpp#L32252) | 怎样核对输出 ID、结束原因和耗时？ |
+
+## 工作记录
+
+- 本地分支 lite/qwen38-4090d-9950x。原始 trim 的 38,901 行经过 [Phase 0 和 1](PHASE_01.md) 后有 36,295 行。03fa079aa 清掉非 CUDA 后端专属分支。1c79a1410 清理未编入 Flash Next 的其他模型分支和已经无引用的 logits_selection.hpp。当前 32,494 行。保留 CUDA 构建下的操作系统适配，不保证其他构建组合可用。
+- 用 Ninja 的 generate.cpp 编译参数执行 MSVC /EP。忽略空行和行首尾空白后，两个新版本和 Phase 1 都是 201,321 行，有效内容相同。最终 exe 与保留的 phase1.exe 同为 87,137,280 字节，二进制仅偏移 272、273、11008068、11008069 共四字节不同，两处都是同一时间戳变化。CTest 11/11。此阶段没有独立重跑完整 ABBA。
+- 工作树 build/gpu 下保存 baseline.exe、phase1.exe、strata.exe。原配置里 exe 指向旧版，请用 build/lite.json 启动最终版。该配置共享原 pack 和原模型。build/phase01-results.zip 保存第一轮报告和样本。build/final.json 与 build/final.log 记录最终回放。
+- 最终版从 [实测记录](PHASE_01.md) 的 fixed.json 派生 fixed256.json，把 --prefill 改为 256。使用以下命令复测。取消发生的时刻可能不同，测试跳过该条的 ID 比对，仍检查取消和重试行为。
+
+```powershell
+$env:STRATA_RESIDENT_PIN='0'
+& ..\ds41-review\.venv\Scripts\python.exe engine/tests/program/qwen38_regression.py build/gpu/strata.exe build/fixed256.json build/final.json --deterministic --smoke --compare build/AS.json
+```
+
+五个请求均完成。取消及重试成功。四条长回答合计 2048 token，Decode 69.80 token/s。这是诊断配置，与默认 ABBA 分开。严格比较返回 1。算术和三个短提示一致，982 token 仓库题的输出下标 31 从 97794 变为 109865。此前 AS 和 BS 匹配。最终结果与另一组原版 AF1 完全匹配，但 AF1 的分块策略不同，不能代替同条件对照。
+
+## 后续裁剪边界
+
+先在相同构建、相同内存模式下重复仓库题并定位首个分叉。下一处优先审计单卡的设备选择和切层预算。保留错误处理、CPU 专家池、内存守卫、实际计算内核与取消路径。不要按关键词删除 multi 或 slot。跨卡调用清理后再碰并发状态。每批记录提交、测试与回退点。

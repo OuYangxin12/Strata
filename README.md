@@ -1,5 +1,7 @@
 # Strata（Qwen3.8-Flash-Next × RTX 4090D + Ryzen 9 9950X 定制裁切分支）
 
+> 当前为 `lite/qwen38-4090d-9950x`。先看 [Lite 入口导读](docs/LITE.md) 和 [实测记录](docs/PHASE_01.md)。下文是 trim 的原始说明。Lite 请留在本分支构建，生成使用 `--serve`。
+
 本分支（`trim/qwen38-4090d-9950x`）基于你的 Fork [`OuYangxin12/Strata`](https://github.com/OuYangxin12/Strata)（`main` 基线提交 `b931c30`，保持未改动）定向裁切而来，与另一条学习用分支 [`trim/ds41-4090d-9950x`](https://github.com/OuYangxin12/Strata/tree/trim/ds41-4090d-9950x) 互不干扰。
 
 专为以下单一目标环境打造：

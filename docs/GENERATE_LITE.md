@@ -1,5 +1,7 @@
 # Qwen3.8 Lite 的 generate.cpp 阅读与裁剪地图
 
+> 本页保留第一次裁剪前的行号。当前代码请看 [Lite 入口导读](LITE.md)。
+
 基线为 `trim/qwen38-4090d-9950x` 的 `90c9d6fe30147bba789fbdcbbe5b9e16c8edd4bc`。下文行号均指 [generate.cpp](../engine/src/program/generate.cpp)，Git blob 为 `66e8342e7d88dcf6486262aaea62c70f77bf2ad4`。变动后请用表中的符号定位。本文只分析，尚未删除实现或对候选版本做运行验证。
 
 **第一刀建议只收窄到常驻服务。** 保留版本、能力查询与帮助，在正常推理路径强制要求 `--serve`。接着移除独立命令行生成分支。先不要碰模型计算、专家存储或并发结构。这样既能缩短入口，又有明确的可验证边界。
