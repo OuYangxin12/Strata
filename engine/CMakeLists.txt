@@ -440,6 +440,12 @@ endif()
 if(STRATA_BUILD_TESTS)
   enable_testing()
 
+  if(TARGET strata)
+    add_test(NAME lite_serve_cli
+      COMMAND "${CMAKE_COMMAND}" "-DENGINE=$<TARGET_FILE:strata>"
+              -P "${_eng}/tests/program/lite_serve_cli.cmake")
+  endif()
+
   add_executable(quant_selftest tests/quant/quant_selftest.cpp)
   target_link_libraries(quant_selftest PRIVATE strata_quant)
   add_test(NAME quant_selftest COMMAND quant_selftest)
