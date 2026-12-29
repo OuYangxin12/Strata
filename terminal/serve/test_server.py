@@ -4914,6 +4914,7 @@ class WebApp(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type", ""), e.read()
 
+    @unittest.skipUnless((Path(__file__).resolve().parent / "web" / "index.html").is_file(), "Web UI omitted in API-only branch")
     def test_page_and_files(self):
         code, ctype, body = self.get("/")
         self.assertEqual(code, 200)
@@ -5146,7 +5147,8 @@ class WebApp(unittest.TestCase):
         try:
             self.assertEqual(self.get("/metrics")[0], 401)
             self.assertEqual(self.get("/metrics", {"Authorization": "Bearer secret"})[0], 200)
-            self.assertEqual(self.get("/")[0], 200)                  # the page itself asks for the key
+            expected_root = 200 if (Path(__file__).resolve().parent / "web" / "index.html").is_file() else 404
+            self.assertEqual(self.get("/")[0], expected_root)
         finally:
             self.svc.api_key = ""
 

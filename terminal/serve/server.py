@@ -9751,7 +9751,11 @@ def make_handler(svc: Service):
                     self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
                 return
             if path == "" or (path == "/api-monitor" and svc.api_monitor):
-                body = (ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")).read_bytes()
+                page = ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")
+                if not page.is_file():
+                    self._json(404, {"error": {"message": "Web UI omitted in this API-only branch; use /health or /v1/*"}})
+                    return
+                body = page.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 if not path:
