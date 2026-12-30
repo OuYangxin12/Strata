@@ -5305,6 +5305,124 @@ static void configure_layer_kernels(const Options& o) {
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
 }
 
+// Prompt routing seeds persist across windows and decay after each installation.
+struct RamPromotionState {
+    bool on = false;
+    float prompt_w = 0.25f, cached_w = 0.15f;
+    int per_layer = 2;
+    int skip_top = 2;
+    int64_t installed = 0;
+    std::vector<float> seed;
+};
+
+// Install completed reads at a window boundary, then rank new promotions by
+// expected stall saved per byte. Only successfully queued reads consume budget.
+static void stage_ram_promotions(RamPromotionState& state, strata::core::FileExpertSource& src,
+                                 const strata::core::ModelGeometry& g, const int32_t* residency,
+                                 const float* usage, int budget) {
+    state.installed += src.ram_install(residency, g.n_expert);
+    for (float& x : state.seed) x *= 0.95f;
+    struct Cand { float score; int32_t e; };
+    struct RamSwap2 { float gain; int32_t layer, in, out; };
+    std::vector<RamSwap2> swaps;
+    std::vector<Cand> ins, outs;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const float* u = usage + l * g.n_expert;
+        const float* sd = state.seed.empty() ? nullptr : state.seed.data() + l * g.n_expert;
+        const int32_t* r = residency + l * g.n_expert;
+        ins.clear();
+        outs.clear();
+        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+            if (r[e] >= 0) continue;   // in VRAM
+            const float ue = u[e] + (sd != nullptr ? sd[e] : 0.0f);
+            if (src.has_resident(l, e)) outs.push_back({ue, e});
+            else if (ue >= 2.0f) ins.push_back({ue, e});
+        }
+        // the GPU tier's own next picks are left to it: its round takes the layer's most used experts
+        // outside VRAM (about 2 a layer a round), and a RAM place spent on one of them is skipped at the
+        // install (measured: 60% of the promotions skipped before this rule) - STRATA_RAM_ADAPT_SKIP_TOP
+        if (state.skip_top > 0 && !ins.empty()) {
+            std::vector<float> du;
+            for (const Cand& c : ins) du.push_back(u[c.e]);
+            const size_t k = std::min(du.size(), (size_t) state.skip_top);
+            std::nth_element(du.begin(), du.begin() + (std::ptrdiff_t) (k - 1), du.end(), std::greater<float>());
+            const float top = du[k - 1];
+            size_t dropped = 0;
+            ins.erase(std::remove_if(ins.begin(), ins.end(), [&](const Cand& c) {
+                          if (dropped < k && u[c.e] >= top) { ++dropped; return true; }
+                          return false;
+                      }), ins.end());
+        }
+        if (ins.empty() || outs.empty()) continue;
+        const size_t P = (size_t) state.per_layer;
+        const size_t ni = std::min(ins.size(), 2 * P), no = std::min(outs.size(), P);
+        std::partial_sort(ins.begin(), ins.begin() + (std::ptrdiff_t) ni, ins.end(),
+                          [](const Cand& a, const Cand& b) { return a.score > b.score; });
+        std::partial_sort(outs.begin(), outs.begin() + (std::ptrdiff_t) no, outs.end(),
+                          [](const Cand& a, const Cand& b) { return a.score < b.score; });
+        ins.resize(ni);
+        for (Cand& c : ins) {   // the miss cost of the few best: cold on the drive, or in the page cache
+            if (src.ram_queued(l, c.e)) { c.score = -1.0f; continue; }
+            c.score *= src.tier_of(l, c.e) == 1 ? state.cached_w : 1.0f;
+        }
+        std::sort(ins.begin(), ins.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
+        const double bytes = (double) std::max<uint64_t>(1, src.blob_bytes(l));
+        size_t oi = 0;
+        for (size_t k = 0; k < ins.size() && oi < no; ++k) {
+            while (oi < no && src.ram_queued(l, outs[oi].e)) ++oi;
+            if (oi >= no) break;
+            const float gain = ins[k].score - outs[oi].score;   // the evicted one would cost a drive read
+            if (ins[k].score <= 0.0f || gain < 1.0f) break;
+            swaps.push_back({(float) (gain / bytes * 1048576.0), (int32_t) l, ins[k].e, outs[oi].e});
+            ++oi;
+        }
+    }
+    std::sort(swaps.begin(), swaps.end(), [](const RamSwap2& a, const RamSwap2& b) { return a.gain > b.gain; });
+    int staged_n = 0;
+    for (const RamSwap2& x : swaps) {
+        if (staged_n >= budget) break;
+        if (src.ram_stage(x.layer, x.in, x.out)) ++staged_n;
+    }
+}
+
+// Exchange hot file experts for cold residents of the same layer. Reusing
+// already staged data is free, so only fresh file reads consume the budget.
+static void replace_ram_experts(strata::core::FileExpertSource& src, const strata::core::ModelGeometry& g,
+                                const int32_t* residency, const float* usage, int budget) {
+    constexpr float kRamAdaptRouted = 2.0f, kRamAdaptUnused = 0.5f;
+    constexpr size_t kRamAdaptPerLayer = 4;
+    struct RamSwap { float gain; int32_t layer, in, out; };
+    std::vector<RamSwap> swaps;
+    std::vector<int32_t> ins, outs;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const float* u = usage + l * g.n_expert;
+        const int32_t* r = residency + l * g.n_expert;
+        ins.clear();
+        outs.clear();
+        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+            if (r[e] >= 0) continue;   // in VRAM: the RAM copy does not hold it
+            if (src.has_resident(l, e)) outs.push_back(e);
+            else if (u[e] >= kRamAdaptRouted) ins.push_back(e);
+        }
+        const size_t ni = std::min(ins.size(), kRamAdaptPerLayer), no = std::min(outs.size(), kRamAdaptPerLayer);
+        std::partial_sort(ins.begin(), ins.begin() + (std::ptrdiff_t) ni, ins.end(),
+                          [&](int32_t a, int32_t b) { return u[a] > u[b]; });
+        std::partial_sort(outs.begin(), outs.begin() + (std::ptrdiff_t) no, outs.end(),
+                          [&](int32_t a, int32_t b) { return u[a] < u[b]; });
+        for (size_t i = 0; i < ni && i < no && u[outs[i]] < kRamAdaptUnused; ++i)
+            swaps.push_back({u[ins[i]] - u[outs[i]], (int32_t) l, ins[i], outs[i]});
+    }
+    std::sort(swaps.begin(), swaps.end(),
+              [](const RamSwap& a, const RamSwap& b) { return a.gain > b.gain; });
+    // the incoming expert was usually just read for the window before: a pair whose `in` still sits in that
+    // read's stage buffer moves with a copy out of it (no file read); n caps only the pairs that need the file read
+    int file_left = budget;
+    for (const RamSwap& x : swaps) {
+        if (src.replace_resident_staged(x.layer, x.in, x.out)) continue;
+        if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
+    }
+}
+
 // Busy status covers a whole request, including failed commands and early exits.
 struct RequestBusyScope {
     RequestBusyScope() {
@@ -11964,15 +12082,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
         strata::prefill::Prefill sp(resolved_policy);
-        // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
-        struct RamAdapt2 {
-            bool on = false;
-            float prompt_w = 0.25f, cached_w = 0.15f;
-            int per_layer = 2;
-            int skip_top = 2;
-            int64_t installed = 0;
-            std::vector<float> seed;
-        } ram_adapt2;
+        RamPromotionState ram_adapt2;
         {
             const char* v = ::strata::program::RuntimeConfig::value("STRATA_RAM_ADAPT2");
             ram_adapt2.on = v != nullptr && std::atoi(v) != 0;
@@ -24491,6 +24601,52 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 }
             }
 
+            // Finish or gate the previous window's copies before exposing the
+            // next mapping. RAM promotions require an idle GPU exchange path.
+            auto prepare_expert_cache = [&](bool first) {
+                if (adapt_nowait() || (adapt_zero_stall && !ajob)) apply_pending(false);
+                else if (aov && (!pending.empty() || (peer.valid() && peer.has_pending())) && !aflipped) {
+                    // 0.1.43 STRATA_ADAPT_OVERLAP: the tables take the swaps now, exactly where the wait would have ended;
+                    // the copies still landing are waited for per layer inside the window (AdaptGate)
+                    // (resident RAM mode: the staged evicted experts look committed to the planner at once, the RAM
+                    // copy's places stay as they are until the copies have landed; see soft_commit_exchanges)
+                    if (src.complement_ready() && !src.soft_commit_exchanges()) {
+                        apply_pending(true);   // not possible here: the plain wait
+                    } else {
+                        for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
+                        if (peer.valid()) peer.flip_pending();   // its copies land over its own link, gated the same way
+                        res_upload();
+                        aflipped = true;
+                        ++aov_flips;
+                        agate.active.store(true, std::memory_order_release);
+                    }
+                }
+                else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
+                static const int ram_adapt_n = [] {
+                    const char* e = ::strata::program::RuntimeConfig::value("STRATA_RAM_ADAPT");
+                    return e != nullptr ? std::max(0, std::atoi(e)) : 0;
+                }();
+                if (ram_adapt_n > 0 && !first && !drive.d.usage.empty() && pending.empty() &&
+                    (!ajob || astate == AState::Idle) && src.complement_ready() && !peer.valid() &&
+                    !remote_opt && o.batch == 0) {
+                    if (ram_adapt2.on)
+                        stage_ram_promotions(ram_adapt2, src, g, host_res.data(), drive.d.usage.data(), ram_adapt_n);
+                    else
+                        replace_ram_experts(src, g, host_res.data(), drive.d.usage.data(), ram_adapt_n);
+                }
+                return adapt_tick(false);
+            };
+
+            // Each row sees the history before its own token, including earlier drafts.
+            auto stage_penalties = [&](int rows) {
+                if (hist_n <= 0) return;
+                strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), rows,
+                                              hist_n, hist_stage.data());
+                const strata::core::OnDevice on_h(hist_dev);
+                cudaMemcpy(d_hist, hist_stage.data(), (size_t) rows * (size_t) hist_n * sizeof(int32_t),
+                           cudaMemcpyHostToDevice);
+            };
+
             // Verify one attempt. A reduced DFlash2 retry uses contiguous rows unless
             // the linear plan explicitly requires indexed rows in the direct slot.
             auto verify_window = [&](int rows, bool indexed, const strata::spec::TreePlan16* tree,
@@ -24971,167 +25127,18 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
                 const Clock::time_point taw0 = Clock::now();
                 const bool asw_skip = first_window || merged || tier_rests();   // the session's tier choice counts steady decode windows only
-                double asw_wait_ms = 0;
-                if (adapt_nowait() || (adapt_zero_stall && !ajob)) apply_pending(false);
-                else if (aov && (!pending.empty() || (peer.valid() && peer.has_pending())) && !aflipped) {
-                    // 0.1.43 STRATA_ADAPT_OVERLAP: the tables take the swaps now, exactly where the wait would have ended;
-                    // the copies still landing are waited for per layer inside the window (AdaptGate)
-                    // (resident RAM mode: the staged evicted experts look committed to the planner at once, the RAM
-                    // copy's places stay as they are until the copies have landed; see soft_commit_exchanges)
-                    if (src.complement_ready() && !src.soft_commit_exchanges()) {
-                        apply_pending(true);   // not possible here: the plain wait
-                    } else {
-                        for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
-                        if (peer.valid()) peer.flip_pending();   // its copies land over its own link, gated the same way
-                        res_upload();
-                        aflipped = true;
-                        ++aov_flips;
-                        agate.active.store(true, std::memory_order_release);
-                    }
-                }
-                else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
-                // STRATA_RAM_ADAPT=<n> (opt-in, the resident RAM mode on one GPU): the RAM copy is chosen once, at
-                // start, so an expert it does not hold is read from the file every time the conversation routes to
-                // it.  With this, before a window and while no adaptive round is in flight, up to n experts the windows
-                // keep routing to (the adaptive tier's decayed count, at least its own candidate floor of 2) take the
-                // RAM places of experts of their layer that are not routed to (count below 0.5), one pair per layer,
-                // the largest difference first.  One blob read each, on this thread; the RAM stays the same size, and
-                // the routing, the weights and the VRAM tier's own rule are untouched.
-                static const int ram_adapt_n = [] {
-                    const char* e = ::strata::program::RuntimeConfig::value("STRATA_RAM_ADAPT");
-                    return e != nullptr ? std::max(0, std::atoi(e)) : 0;
-                }();
-                if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
-                    (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
-                    !remote_opt && o.batch == 0) {
-                    // 149-prefetch STRATA_RAM_ADAPT2=1: install the promotions whose reads have landed (window boundary:
-                    // nothing reads the RAM copy now), then stage the next ones, ranked by the stall they are expected to
-                    // save per byte: (decayed decode count + the prompt's seed) x the miss's cost (a cold expert costs
-                    // a drive read, one in the page cache STRATA_RAM_ADAPT_CACHED_W of that), against what the evicted
-                    // one is expected to cost; up to STRATA_RAM_ADAPT_PER_LAYER pairs a layer.  The reads run on the
-                    // source's I/O thread, not here.
-                    ram_adapt2.installed += src.ram_install(host_res.data(), g.n_expert);
-                    for (float& x : ram_adapt2.seed) x *= 0.95f;
-                    struct Cand { float score; int32_t e; };
-                    struct RamSwap2 { float gain; int32_t layer, in, out; };
-                    std::vector<RamSwap2> swaps;
-                    std::vector<Cand> ins, outs;
-                    for (int64_t l = 0; l < g.n_layers; ++l) {
-                        const float* u = drive.d.usage.data() + l * g.n_expert;
-                        const float* sd = ram_adapt2.seed.empty() ? nullptr : ram_adapt2.seed.data() + l * g.n_expert;
-                        const int32_t* r = host_res.data() + l * g.n_expert;
-                        ins.clear();
-                        outs.clear();
-                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                            if (r[e] >= 0) continue;   // in VRAM
-                            const float ue = u[e] + (sd != nullptr ? sd[e] : 0.0f);
-                            if (src.has_resident(l, e)) outs.push_back({ue, e});
-                            else if (ue >= 2.0f) ins.push_back({ue, e});
-                        }
-                        // the GPU tier's own next picks are left to it: its round takes the layer's most used experts
-                        // outside VRAM (about 2 a layer a round), and a RAM place spent on one of them is skipped at the
-                        // install (measured: 60% of the promotions skipped before this rule) - STRATA_RAM_ADAPT_SKIP_TOP
-                        if (ram_adapt2.skip_top > 0 && !ins.empty()) {
-                            std::vector<float> du;
-                            for (const Cand& c : ins) du.push_back(u[c.e]);
-                            const size_t k = std::min(du.size(), (size_t) ram_adapt2.skip_top);
-                            std::nth_element(du.begin(), du.begin() + (std::ptrdiff_t) (k - 1), du.end(), std::greater<float>());
-                            const float top = du[k - 1];
-                            size_t dropped = 0;
-                            ins.erase(std::remove_if(ins.begin(), ins.end(), [&](const Cand& c) {
-                                          if (dropped < k && u[c.e] >= top) { ++dropped; return true; }
-                                          return false;
-                                      }), ins.end());
-                        }
-                        if (ins.empty() || outs.empty()) continue;
-                        const size_t P = (size_t) ram_adapt2.per_layer;
-                        const size_t ni = std::min(ins.size(), 2 * P), no = std::min(outs.size(), P);
-                        std::partial_sort(ins.begin(), ins.begin() + (std::ptrdiff_t) ni, ins.end(),
-                                          [](const Cand& a, const Cand& b) { return a.score > b.score; });
-                        std::partial_sort(outs.begin(), outs.begin() + (std::ptrdiff_t) no, outs.end(),
-                                          [](const Cand& a, const Cand& b) { return a.score < b.score; });
-                        ins.resize(ni);
-                        for (Cand& c : ins) {   // the miss cost of the few best: cold on the drive, or in the page cache
-                            if (src.ram_queued(l, c.e)) { c.score = -1.0f; continue; }
-                            c.score *= src.tier_of(l, c.e) == 1 ? ram_adapt2.cached_w : 1.0f;
-                        }
-                        std::sort(ins.begin(), ins.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
-                        const double bytes = (double) std::max<uint64_t>(1, src.blob_bytes(l));
-                        size_t oi = 0;
-                        for (size_t k = 0; k < ins.size() && oi < no; ++k) {
-                            while (oi < no && src.ram_queued(l, outs[oi].e)) ++oi;
-                            if (oi >= no) break;
-                            const float gain = ins[k].score - outs[oi].score;   // the evicted one would cost a drive read
-                            if (ins[k].score <= 0.0f || gain < 1.0f) break;
-                            swaps.push_back({(float) (gain / bytes * 1048576.0), (int32_t) l, ins[k].e, outs[oi].e});
-                            ++oi;
-                        }
-                    }
-                    std::sort(swaps.begin(), swaps.end(), [](const RamSwap2& a, const RamSwap2& b) { return a.gain > b.gain; });
-                    int staged_n = 0;
-                    for (const RamSwap2& x : swaps) {
-                        if (staged_n >= ram_adapt_n) break;
-                        if (src.ram_stage(x.layer, x.in, x.out)) ++staged_n;
-                    }
-                } else
-                if (ram_adapt_n > 0 && !first_window && !drive.d.usage.empty() && pending.empty() &&
-                    (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
-                    !remote_opt && o.batch == 0) {
-                    // up to kRamAdaptPerLayer pairs a layer: the layer's most routed experts outside the copy against its least
-                    // routed ones in it, paired in that order while the outgoing one is still unused
-                    constexpr float kRamAdaptRouted = 2.0f, kRamAdaptUnused = 0.5f;
-                    constexpr size_t kRamAdaptPerLayer = 4;
-                    struct RamSwap { float gain; int32_t layer, in, out; };
-                    std::vector<RamSwap> swaps;
-                    std::vector<int32_t> ins, outs;
-                    for (int64_t l = 0; l < g.n_layers; ++l) {
-                        const float* u = drive.d.usage.data() + l * g.n_expert;
-                        const int32_t* r = host_res.data() + l * g.n_expert;
-                        ins.clear();
-                        outs.clear();
-                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                            if (r[e] >= 0) continue;   // in VRAM: the RAM copy does not hold it
-                            if (src.has_resident(l, e)) outs.push_back(e);
-                            else if (u[e] >= kRamAdaptRouted) ins.push_back(e);
-                        }
-                        const size_t ni = std::min(ins.size(), kRamAdaptPerLayer), no = std::min(outs.size(), kRamAdaptPerLayer);
-                        std::partial_sort(ins.begin(), ins.begin() + (std::ptrdiff_t) ni, ins.end(),
-                                          [&](int32_t a, int32_t b) { return u[a] > u[b]; });
-                        std::partial_sort(outs.begin(), outs.begin() + (std::ptrdiff_t) no, outs.end(),
-                                          [&](int32_t a, int32_t b) { return u[a] < u[b]; });
-                        for (size_t i = 0; i < ni && i < no && u[outs[i]] < kRamAdaptUnused; ++i)
-                            swaps.push_back({u[ins[i]] - u[outs[i]], (int32_t) l, ins[i], outs[i]});
-                    }
-                    std::sort(swaps.begin(), swaps.end(),
-                              [](const RamSwap& a, const RamSwap& b) { return a.gain > b.gain; });
-                    // the incoming expert was usually just read for the window before: a pair whose `in` still sits in that
-                    // read's stage buffer moves with a copy out of it (no file read); n caps only the pairs that need the file read
-                    int file_left = ram_adapt_n;
-                    for (const RamSwap& x : swaps) {
-                        if (src.replace_resident_staged(x.layer, x.in, x.out)) continue;
-                        if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
-                    }
-                }
-                if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
+                if (!prepare_expert_cache(first_window)) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
-                asw_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
+                double asw_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
                 dt_adapt_wait += asw_wait_ms;
                 if (hist_n > 0) {
                     if (batch_direct_slot) {
                         const int64_t pen_from = std::max<int64_t>((int64_t) pen_gen0, (int64_t) consumed.size() - hist_n);
                         ver.set_slot_history(direct_slot, consumed.data() + pen_from, (int64_t) consumed.size() - pen_from);
                     } else {
-                        // the tails the penalties count over, ONE PER ROW: the tokens the state has consumed, the
-                        // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
-                        // before that row - what plain decode would have counted there.  (Until 0.1.19 only row 0
-                        // was staged, and the drafted rows read unwritten slots.)
-                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
-                                                      hist_n, hist_stage.data());
-                        const strata::core::OnDevice on_h(hist_dev);
-                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice);
+                        stage_penalties(T);
                     }
                 }
                 // the elastic K/V or lazy host copy: the window's cells and the drafter's beyond them
@@ -25195,13 +25202,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    if (hist_n > 0) {
-                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
-                                                      hist_n, hist_stage.data());
-                        const strata::core::OnDevice on_h(hist_dev);
-                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice);
-                    }
+                    stage_penalties(T);
                     if (!reserve_gen()) {
                         std::printf("ERR serial retry reservation\n");
                         return 1;
