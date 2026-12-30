@@ -5545,23 +5545,25 @@ static bool commit_window(strata::core::Verifier& verifier, strata::program::dec
     return verifier.commit(commit.rows, error);
 }
 
-static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** argv) {
-    const bool self_commit_held_back = apply_batch_and_draft_defaults(o);
-    strata::cuda_provider::DeviceProviders cuda_providers;
-    const auto defaults = initialize_cuda_providers(cuda_providers);
-    if (!defaults) return 2;
+// Device choices needed by both the startup probes and the live verifier.
+// Helper devices supply expert caches only. All layers stay on the primary.
+struct DevicePlan {
+    CudaDefaults defaults;
+    int primary = 0;
+    std::array<int, 3> helpers = {1, 2, 3};
+    bool remote_caches = false;
+    bool early_remote = false;
+    bool pcie_given = false;
+    bool rtx30_lazy_mod = false;
+    bool self_commit_held_back = false;
+    int64_t slot_guard = 0;
+    int64_t requested_chunk = 0;
+};
 
-    configure_prefill_capacity(o);
-    strata::core::set_coupled_draft(o.coupled_draft);
-    if (!configure_host_affinity(o)) return 2;
-    strata::core::set_peer_portable(peer_on(o));   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
-    // Tesla P100: the prompt peer computes on MMQ only, so with --peer-device the GP100 FP16-path default stands aside (gp100_prompt_default.hpp)
-    strata::prefill::peer_device_requested().store(peer_on(o));
-    if (!configure_memory_guard(o)) return 2;
-    // STRATA_PRIMARY_DEVICE: which VISIBLE device the engine's own session runs on.  The Windows HIP runtime
-    // enumerates the cards in a fixed order no HIP_VISIBLE_DEVICES list can change (it only filters), so with a
-    // slower card first a run could only put the model on it (RX 6600 before RX 6800).  0 (unset) is upstream's
-    // behavior. The helper caches and peer tier follow the selected primary device.
+// Apply explicit placement and repeatability choices before probing bandwidth.
+static std::optional<DevicePlan> plan_devices(Options& o, const CudaDefaults& defaults) {
+    DevicePlan plan;
+    plan.defaults = defaults;
     const int primary_device = [] {
         const char* v = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
         const int n = v != nullptr ? std::atoi(v) : 0;
@@ -5586,28 +5588,18 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
         else if (o.pcie_frac < 1.0) std::fprintf(stderr, "strata: deterministic mode: --pcie-frac %.2f is kept, so a missed expert may still run on the CPU and the answers may not repeat exactly\n", o.pcie_frac);
     }
-    const bool pcie_given = o.pcie_frac >= 0.0;
-    constexpr bool multi_gpu = false;
-    constexpr bool split_same = false;
+    plan.primary = primary_device;
+    plan.pcie_given = o.pcie_frac >= 0.0;
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
         std::fprintf(stderr, "strata generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
-        return 2;
+        return std::nullopt;
     }
     if (o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.empty())) {
         std::fprintf(stderr, "strata generate: --resident-cpu-experts requires --mmap-experts and a static --expert-profile\n");
-        return 2;
+        return std::nullopt;
     }
-    const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
+    plan.remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
                                o.expert_cache_remote[2] > 0;
-    // A layer split keeps the resident RAM mode: every stage's GPU cache is left out of the RAM copy, and an adaptive
-    // swap copies an evicted expert back from the card that owns its layer (resident_stage_swaps).
-    // The helper-GPU caches are allowed beside the resident RAM mode too: their experts are left out of the RAM copy
-    // like a stage's (below), the helpers' refills read through the source (the RAM copy when it holds the bytes),
-    // and the two adaptive tiers already keep each other's experts out (helper_holds in the primary's candidates,
-    // RemoteExpertOpt::adapt's resident table).  Measured on RX 6800 + RX 6600, Windows (docs/SECOND_GPU.md).
-    // the helper-GPU expert caches (--expert-cache-remote, docs/SECOND_GPU.md): CUDA1..3 on one GPU; with a layer
-    // split, the visible GPUs no stage runs on, in order
-    int remote_dev[3] = {1, 2, 3};
     if (primary_device != 0) {
         // STRATA_PRIMARY_DEVICE: the helpers are the visible devices except the primary, in order
         int n_vis = 1;
@@ -5615,9 +5607,14 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         cudaGetLastError();
         int k = 0;
         for (int d = 0; d < n_vis && k < 3; ++d)
-            if (d != primary_device) remote_dev[k++] = d;
-        for (; k < 3; ++k) remote_dev[k] = -1;
+            if (d != primary_device) plan.helpers[k++] = d;
+        for (; k < 3; ++k) plan.helpers[k] = -1;
     }
+    return plan;
+}
+
+// Size startup buffers with one placeholder token. GEN supplies the real prompt.
+static bool configure_prompt_storage(Options& o) {
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_own_from_auto = !o.prefill_own_keep_chunk;
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
@@ -5634,36 +5631,19 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
-        return 2;
+        return false;
     }
-    const auto kv = configure_kv_cache(o);
-    if (!kv) return 2;
+    return true;
+}
 
-
-    const char* linear_source = ::strata::program::RuntimeConfig::value("STRATA_DRAFT_METHOD");
-    const auto linear_mode = strata::spec::linear::parse(linear_source);
-    const bool linear_on = linear_mode != strata::spec::linear::Mode::off;
-    if (const int status = configure_draft_windows(o, linear_mode)) return status;
-    strata::core::layer_set_shared_early(!o.shared_late);
-
-    if (!resolve_model_files(o)) return 2;
-    auto rope = validate_context(o);
-    if (!rope) return 2;
-    auto& rope_cfg = *rope;
-    if (!prepare_execution_options(o) || !configure_cpu_experts(o)) return 2;
-    if (!o.native_head_gguf.empty() && !o.stream_token) {
-        std::fprintf(stderr, "--native-head-gguf requires --stream-token\n");
-        return 2;
-    }
-    if (!load_expert_layout(o, *defaults)) return 1;
-
-    std::string err;
+// Bind the compiled geometry and selected KV layout to one policy snapshot.
+static std::optional<strata::execution::RuntimePolicy> resolve_lite_policy(
+        const Options& o, const strata::program::RuntimeConfig& environment, strata::memory::KvFormat kv) {
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
     const auto& kv_geometry = strata::core::kCompiledGeometry;
-    const strata::memory::Placement placement{multi_gpu, o.peer_device >= 0, native_pack,
+    const strata::memory::Placement placement{false, o.peer_device >= 0, native_pack,
         nib::any_on(), o.prefill_head_alias, o.expert_cache, int(o.batch),
-        kv_geometry.n_layers * kv_geometry.n_expert, *kv};
-    const auto environment = strata::program::RuntimeConfig::snapshot();
+        kv_geometry.n_layers * kv_geometry.n_expert, kv};
     const char* paired_req = environment.get("STRATA_PAIRED_Q8_W32");
     const bool paired_on = paired_req != nullptr && !std::strcmp(paired_req, "1");
     const strata::execution::ProjectionQualification proj_qual =
@@ -5676,34 +5656,28 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         o.configured_chunk);
     if (!config) {
         std::fprintf(stderr, "strata generate: runtime policy rejected; check --kv, placement, and environment settings\n");
-        return 2;
+        return std::nullopt;
     }
     const auto& resolved_policy = *config;
     const int reference_slots = resolved_policy.memory.reference_slots;
     if (reference_slots) {
 #if !defined(CUDART_VERSION)
         std::fprintf(stderr, "strata: STRATA_EXPERT_REFERENCE_SLOTS requires CUDA batch serving\n");
-        return 2;
+        return std::nullopt;
 #else
         if (!o.serve || o.no_pool || o.spec_split || o.vram_elastic || o.pipeline_requested ||
             o.expert_cache_per_layer || o.adapt_every != 0 || o.pcie_frac != 1.0 || o.pcie_mode != "kernel") {
             std::fprintf(stderr, "strata: STRATA_EXPERT_REFERENCE_SLOTS requires static batch serving, "
                                  "--adapt-every 0 --pcie-frac 1 --pcie-mode kernel and a ranked cache\n");
-            return 2;
+            return std::nullopt;
         }
 #endif
     }
-    const strata::program::RuntimeConfig::Lease legacy_options(environment);
-    const strata::execution::PolicyBinding::Process legacy_drafts(resolved_policy);
-    if (!legacy_options || !legacy_drafts) return 2;
-    o.draft_adapter = strata::spec::DraftAdapter::read(resolved_policy.spec);
-    // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
-    // the arena are then today's, byte for byte)
-    const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
-    // STRATA_PRIMARY_DEVICE: switch the engine's own thread to the chosen card BEFORE any GPU
-    // context or allocation exists below (the helper preflights, the PCIe probe, the weights and the
-    // arena all follow it).  Every other device switch in the engine saves and restores the current
-    // device, so this single call is where the primary is picked.
+    return config;
+}
+
+// Select the allocating device before creating helper contexts or loading weights.
+static int activate_primary_device(int primary_device) {
     if (primary_device != 0) {
         int n_vis = 0;
         if (cudaGetDeviceCount(&n_vis) != cudaSuccess || primary_device >= n_vis) {
@@ -5750,14 +5724,12 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             }
         }
     }
-    // ---- STRATA_EXPERT_NIBBLE=1 keeps the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as 4-bit codes in their VRAM
-    // slots (strata/core/expert_nibble.hpp).  Unset or 0: nothing here runs, no table is set, and every slot size below is
-    // the GGUF blob's, as before.  On: if anything would read a converted slot as GGUF blocks or write GGUF bytes into
-    // one, the switch is ignored for this start with a warning (before anything is allocated); else the per-layer table
-    // is set before the first slot estimate and the adaptive tier is off (it swaps GGUF blobs in and out of slots).
-    // The residency, the loans and the prompt chunk are checked where they are known (those refuse the start).
+    return 0;
+}
+
+// Converted slots require a compatible reader and cannot be swapped as raw GGUF.
+static void configure_expert_storage(Options& o) {
     const bool nib_asked = nib::config().on || nib::config().error.rfind("STRATA_EXPERT_NIBBLE=", 0) == 0;
-    const int64_t nib_chunk_asked = o.prefill_chunk;   // an explicit --prefill N must stay N (the chunking is in the bits)
     if (nib_asked) {
         std::string why = nibble_refusal(o);
         if (why.empty()) {
@@ -5793,30 +5765,30 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                          nib::config().recheck ? "; STRATA_EXPERT_NIBBLE_RECHECK: every slot's hash after each request" : "");
         }
     }
-    // STRATA_EARLY_REMOTE_CONTEXTS=1: create EVERY secondary context here, like CUDA1's.  Under WSL2 the driver's
-    // pinned/mapped host budget (dxg gpadl, ~1 GiB) is spent by CUDA0's weights and MTP before the later loop runs,
-    // and a new context then fails with cudaErrorMemoryAllocation (CUDA2: "cudaSetDevice(2) failed: out of memory").
+}
+
+// Some drivers cannot create new contexts once the host mapping budget is spent.
+static bool preflight_helpers(const Options& o, DevicePlan& devices) {
+    std::string err;
+    const auto& remote_dev = devices.helpers;
     const char* early_env = ::strata::program::RuntimeConfig::value("STRATA_EARLY_REMOTE_CONTEXTS");
-    const bool early_remote = early_env && early_env[0] == '1';
-    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && (r == 0 || early_remote)) {
+    devices.early_remote = early_env && early_env[0] == '1';
+    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && (r == 0 || devices.early_remote)) {
         // Keep CUDA1's proven startup order: initialise its context before
         // allocating GPU0 weights or mapping the large host expert arena.
         double free_gib = 0;
         if (!strata::core::RemoteExperts::preflight(remote_dev[r], free_gib, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
+            return false;
         }
         std::fprintf(stderr, "strata generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
                      remote_dev[r], free_gib);
     }
-    // plan v0.3 P6: the PCIe share of the missed experts, measured per kind of pack (the paper, finding on PCIe).
-    // PR #44: a x8 link carries half of what the native default assumes - the GPU's SMs read that share over the
-    // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
-    // real H2D bandwidth is probed once; from 20 GB/s up (x16 PCIe 4/5) the measured default stays.  The canonical
-    // pack keeps 0.2 as its start value (0.1.43: PcieAuto refines it on CUDA).  `--calibrate` measures it outright.
-    // NVFP4 packs: 0.25. Their 2.76 MB experts cross the link twice as long as the i-quants' the 0.55 was
-    // measured on, and that copy sits on the GPU's critical path while the CPU pool runs beside it: decode
-    // 103 -> 117 tok/s short, 105 -> 124 at 32K (RTX 5090, PCIe 5 x16, 9950X3D; 0.10 and 0.40 both slower).
+    return true;
+}
+
+// Probe only automatic shares. Keep an explicit CPU/GPU split unchanged.
+static void choose_pcie_share(Options& o, bool native_pack, const CudaDefaults& defaults) {
     if (o.pcie_frac < 0.0) {
         const auto& lay0 = strata::kernels::cpu::expert_layout();
         const bool nvfp4_pack = native_pack && !lay0.fmt.empty() && lay0.fmt[0].gu_type == 40;
@@ -5864,7 +5836,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
         const char* dh_env = ::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS");
-        if (defaults->user_device_hits_env && dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack &&
+        if (defaults.user_device_hits_env && dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack &&
             o.batch <= 0 && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
@@ -5872,15 +5844,10 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                                  "(on-device VRAM hit planning; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)\n");
         }
     }
-    // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
-    // instead of the probe's fixed share above - the CPU's speed sets the right share as much as the link's.  IQ2_XS,
-    // one AVX2 pool worker (emulated on an RTX 5090 + 9950X3D): 16.8-17.2 -> 12.8-13.0 ms a round; the 9950X3D's own
-    // 16 workers: 12.2 either way.  One GPU, no batch slots, no --pcie-frac.
-    auto pcie_balance = [&]() {
-        const char* e = ::strata::program::RuntimeConfig::value("STRATA_PCIE_BALANCE");
-        return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
-    };
-    // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
+}
+
+// Canonical and native packs require different CPU instruction sets.
+static void check_pack_cpu_support(const Options& o, bool native_pack) {
     if (!native_pack) {
         // #2347: an NVFP4 / i-quant / Unsloth pack IS a native pack and runs on an AVX2 CPU (its rows have AVX2
         // kernels).  This refusal is the canonical Q2_0 pack's, reached when the --pack folder has no
@@ -5914,14 +5881,86 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                             : "ggml-cpu (older-CPU build)")
                      : ::strata::program::RuntimeConfig::value("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu (STRATA_NO_IQ256 set)");
 #endif
-    // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
-    // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
+}
+
+// The original method name is used by telemetry. Decode uses the mode
+// validated before runtime policy binding.
+struct DraftMethod {
+    const char* source;
+    strata::spec::linear::Mode mode;
+};
+
+// The session borrows these model resources from the startup scope.
+struct LoadedModel {
+    ModelMetadata& metadata;
+    const strata::kernels::RopeScaling& rope;
+    strata::core::WeightTable& weights;
+};
+
+static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cuda_provider::DeviceProviders& cuda_providers,
+                              const strata::execution::RuntimePolicy& resolved_policy, DraftMethod draft_method,
+                              LoadedModel model, int argc, char** argv);
+
+// Own policy bindings and loaded weights until the final request has drained.
+// Device providers and registered embeddings must keep stable addresses.
+static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** argv) {
+    const bool self_commit_held_back = apply_batch_and_draft_defaults(o);
+    strata::cuda_provider::DeviceProviders cuda_providers;
+    const auto defaults = initialize_cuda_providers(cuda_providers);
+    if (!defaults) return 2;
+
+    configure_prefill_capacity(o);
+    strata::core::set_coupled_draft(o.coupled_draft);
+    if (!configure_host_affinity(o)) return 2;
+    strata::core::set_peer_portable(peer_on(o));   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    // Tesla P100: the prompt peer computes on MMQ only, so with --peer-device the GP100 FP16-path default stands aside (gp100_prompt_default.hpp)
+    strata::prefill::peer_device_requested().store(peer_on(o));
+    if (!configure_memory_guard(o)) return 2;
+
+    auto devices = plan_devices(o, *defaults);
+    if (!devices || !configure_prompt_storage(o)) return 2;
+    devices->rtx30_lazy_mod = rtx30_lazy_mod;
+    devices->self_commit_held_back = self_commit_held_back;
+    const auto kv = configure_kv_cache(o);
+    if (!kv) return 2;
+
+    const char* linear_source = ::strata::program::RuntimeConfig::value("STRATA_DRAFT_METHOD");
+    const auto linear_mode = strata::spec::linear::parse(linear_source);
+    if (const int status = configure_draft_windows(o, linear_mode)) return status;
+    strata::core::layer_set_shared_early(!o.shared_late);
+
+    if (!resolve_model_files(o)) return 2;
+    auto rope = validate_context(o);
+    if (!rope) return 2;
+    auto& rope_cfg = *rope;
+    if (!prepare_execution_options(o) || !configure_cpu_experts(o)) return 2;
+    if (!o.native_head_gguf.empty() && !o.stream_token) {
+        std::fprintf(stderr, "--native-head-gguf requires --stream-token\n");
+        return 2;
+    }
+    if (!load_expert_layout(o, *defaults)) return 1;
+
+    const auto environment = strata::program::RuntimeConfig::snapshot();
+    const auto policy = resolve_lite_policy(o, environment, *kv);
+    if (!policy) return 2;
+    const strata::program::RuntimeConfig::Lease legacy_options(environment);
+    const strata::execution::PolicyBinding::Process legacy_drafts(*policy);
+    if (!legacy_options || !legacy_drafts) return 2;
+    o.draft_adapter = strata::spec::DraftAdapter::read(policy->spec);
+
+    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    devices->slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
+    if (const int status = activate_primary_device(devices->primary)) return status;
+    devices->requested_chunk = o.prefill_chunk;
+    configure_expert_storage(o);
+    if (!preflight_helpers(o, *devices)) return 1;
+    choose_pcie_share(o, native_pack, *defaults);
+    check_pack_cpu_support(o, native_pack);
+
     auto metadata = read_model_metadata(o);
     if (!metadata) return 1;
     if (!configure_model_rope(o, *metadata, rope_cfg)) return 2;
     auto& g = metadata->geometry;
-    auto& ple_consts_run = metadata->ple;
-    auto& K = metadata->experts_per_token;
 
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
@@ -5933,6 +5972,37 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
     strata::core::NativeDense native_dense;
     if (!load_model_weights(o, g, std::move(*skip), wt, native_dense)) return 1;
     configure_layer_kernels(o);
+    return serve_loaded_model(o, *devices, cuda_providers, *policy, {linear_source, linear_mode},
+                              {*metadata, rope_cfg, wt}, argc, argv);
+}
+
+// Build the per-session cache and verifier around the loaded model, then serve
+// stdin commands. The caller retains all process-wide registrations.
+static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cuda_provider::DeviceProviders& cuda_providers,
+                              const strata::execution::RuntimePolicy& resolved_policy, DraftMethod draft_method,
+                              LoadedModel model, int argc, char** argv) {
+    auto& g = model.metadata.geometry;
+    auto& K = model.metadata.experts_per_token;
+    auto& ple_consts_run = model.metadata.ple;
+    const auto& rope_cfg = model.rope;
+    auto& wt = model.weights;
+    const auto linear_mode = draft_method.mode;
+    const char* linear_source = draft_method.source;
+    const bool linear_on = linear_mode != strata::spec::linear::Mode::off;
+    const int reference_slots = resolved_policy.memory.reference_slots;
+    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    const int primary_device = devices.primary;
+    const auto& remote_dev = devices.helpers;
+    const bool remote_caches = devices.remote_caches;
+    const bool pcie_given = devices.pcie_given;
+    const int64_t slot_guard = devices.slot_guard;
+    constexpr bool multi_gpu = false;
+    constexpr bool split_same = false;
+    std::string err;
+    auto pcie_balance = [&]() {
+        const char* e = ::strata::program::RuntimeConfig::value("STRATA_PCIE_BALANCE");
+        return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
+    };
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
@@ -7714,7 +7784,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                          pm_drafts > 1 ? "s" : "");
         }
     }
-    if (self_commit_held_back) {   // #6160: the stack as measured wherever PIPED_MTP does not run
+    if (devices.self_commit_held_back) {   // #6160: the stack as measured wherever PIPED_MTP does not run
         if (piped_mtp) {
             std::fprintf(stderr, "strata generate: STRATA_BATCH_SELF_COMMIT left off: it would turn STRATA_PIPED_MTP off\n");
         } else {
@@ -8213,7 +8283,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
     }
     // Create the additional contexts after MTP has secured CUDA0 memory, but
     // before the host arena maps its expert pages into their address spaces.
-    for (int r = 1; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && !early_remote) {
+    for (int r = 1; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && !devices.early_remote) {
         double free_gib = 0;
         if (!strata::core::RemoteExperts::preflight(remote_dev[r], free_gib, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -8874,7 +8944,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         // the WDDM floor after all late allocations and graph captures.
         int rtx30_cur_dev = 0;
         if (cudaGetDevice(&rtx30_cur_dev) != cudaSuccess) { (void) cudaGetLastError(); rtx30_cur_dev = 0; }
-        const int64_t rtx30_lazy_headroom = strata::core::rtx30_lazy_module_headroom_mib(rtx30_cur_dev, rtx30_lazy_mod);
+        const int64_t rtx30_lazy_headroom = strata::core::rtx30_lazy_module_headroom_mib(rtx30_cur_dev, devices.rtx30_lazy_mod);
         int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) + rtx30_lazy_headroom;
         // #8724: on an integrated GPU what is allocated after the cache comes out of system RAM too (uma_cache.hpp kUmaLateAllocMib)
         if (uma_clamped) late_mib = std::max<int64_t>(late_mib, strata::core::uma_late_alloc_mib());
@@ -12698,7 +12768,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             // the chunk it reads without the switch (the chunking is part of the replies' bits: auto's ceiling, or
             // --prefill N, and no host-aware plan of smaller chunks).  Otherwise refused, never a quietly different reply.
             std::string why;
-            const int64_t expect = o.prefill_auto ? auto_ceiling : nib_chunk_asked;
+            const int64_t expect = o.prefill_auto ? auto_ceiling : devices.requested_chunk;
             if (any_loan) why = "the prompt path borrows expert-cache slots (a loan is refilled with GGUF blobs)";
             else if (o.prefill_chunk != expect)
                 why = "the prompt chunk is " + std::to_string(o.prefill_chunk) + " tokens, not the " + std::to_string(expect) +
@@ -14661,9 +14731,9 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         moe_in.explicit_pcie_frac = o.pcie_frac;
         moe_in.deterministic      = g_deterministic;
         moe_in.pcie_capable       = srcp != nullptr && (g.n_layers <= 0 || srcp->pcie_layer(0));
-        moe_in.user_device_hits   = defaults->user_device_hits_env && (::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
+        moe_in.user_device_hits   = devices.defaults.user_device_hits_env && (::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
                                     std::atoi(::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS")) != 0);
-        moe_in.auto_device_hits   = defaults->auto_device_hits_env;
+        moe_in.auto_device_hits   = devices.defaults.auto_device_hits_env;
         moe_in.pcie_frac_old      = pfd_old_serve;
         moe_in.k_rule_on          = k_rule_serve;
         moe_in.fallback_pcie_frac = o.pcie_frac;
