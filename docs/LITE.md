@@ -1,22 +1,28 @@
 # Lite 的真实请求路径
 
-当前导读对应 `1c79a1410faca652fe6fc78650ff41b8bc50fede`。从 [main](../engine/src/program/generate.cpp#L3677) 起读。之前的 [完整分区表](GENERATE_LITE.md) 保留旧版行号，适合与历史版本对照。
+当前导读对应 Lite 单卡分层规划裁剪后的代码。从 [main](../engine/src/program/generate.cpp#L3651) 起读。之前的 [完整分区表](GENERATE_LITE.md) 保留旧版行号，适合与历史版本对照。
 
 | 阅读顺序 | 对象和位置 | 带着什么问题读 |
 |---|---|---|
-| 1 | [Options](../engine/src/program/generate.cpp#L797) 和 [参数解析](../engine/src/program/generate.cpp#L3840) | 启动选项来自哪里？为什么 --serve 收到 GEN 才有真实提示词？ |
-| 2 | [ModelGeometry](../engine/src/program/generate.cpp#L5605) | 编译时的形状怎样约束 GGUF 和执行器？ |
-| 3 | [FileExpertSource](../engine/src/program/generate.cpp#L9569) → [ExpertCache](../engine/src/program/generate.cpp#L10058) → [Drive](../engine/src/program/generate.cpp#L11483) | 专家在哪里？缓存未命中时由谁获取？ |
-| 4 | [服务作用域](../engine/src/program/generate.cpp#L13781) → [Verifier](../engine/src/program/generate.cpp#L14762) → [win_pool_fn](../engine/src/program/generate.cpp#L15377) | 单卡也用 drive_pool_multi。回调和传给它的对象必须匹配 |
-| 5 | [adapt_tick](../engine/src/program/generate.cpp#L18013) 和 [StdinShared](../engine/src/program/generate.cpp#L18202) | 后台交换和 STOP 怎样跨越计算步骤？ |
-| 6 | [READY](../engine/src/program/generate.cpp#L18643) → [请求循环](../engine/src/program/generate.cpp#L23206) → [GEN](../engine/src/program/generate.cpp#L23674) | 哪些变量由同一进程复用？哪些在下一条请求重建？ |
-| 7 | [sp.run](../engine/src/program/generate.cpp#L27012) → [Prefill::run](../engine/src/prefill/prefill.cpp#L13629) | q 和 r 限定哪段输入？前缀复用和长输入分块为什么会改变执行路径？ |
-| 8 | [Decode 循环](../engine/src/program/generate.cpp#L30243) → [ver.run](../engine/src/program/generate.cpp#L30945) → [Verifier::run](../engine/src/core/verify.cpp#L6666) | 为什么无 MTP 的请求也要调用验证器？ |
-| 9 | [emit_token](../engine/src/program/generate.cpp#L31206) → [DONE](../engine/src/program/generate.cpp#L31854) → [统计](../engine/src/program/generate.cpp#L32252) | 怎样核对输出 ID、结束原因和耗时？ |
+| 1 | [Options](../engine/src/program/generate.cpp#L797) 和 [参数解析](../engine/src/program/generate.cpp#L3814) | 启动选项来自哪里？为什么 --serve 收到 GEN 才有真实提示词？ |
+| 2 | [ModelGeometry](../engine/src/program/generate.cpp#L5405) | 编译时的形状怎样约束 GGUF 和执行器？ |
+| 3 | [FileExpertSource](../engine/src/program/generate.cpp#L8024) → [ExpertCache](../engine/src/program/generate.cpp#L8513) → [Drive](../engine/src/program/generate.cpp#L9726) | 专家在哪里？缓存未命中时由谁获取？ |
+| 4 | [服务作用域](../engine/src/program/generate.cpp#L12020) → [Verifier](../engine/src/program/generate.cpp#L13001) → [win_pool_fn](../engine/src/program/generate.cpp#L13616) | 单卡也用 drive_pool_multi。回调和传给它的对象必须匹配 |
+| 5 | [adapt_tick](../engine/src/program/generate.cpp#L16240) 和 [StdinShared](../engine/src/program/generate.cpp#L16429) | 后台交换和 STOP 怎样跨越计算步骤？ |
+| 6 | [READY](../engine/src/program/generate.cpp#L16870) → [请求循环](../engine/src/program/generate.cpp#L21433) → [GEN](../engine/src/program/generate.cpp#L21901) | 哪些变量由同一进程复用？哪些在下一条请求重建？ |
+| 7 | [sp.run](../engine/src/program/generate.cpp#L25239) → [Prefill::run](../engine/src/prefill/prefill.cpp#L13629) | q 和 r 限定哪段输入？前缀复用和长输入分块为什么会改变执行路径？ |
+| 8 | [Decode 循环](../engine/src/program/generate.cpp#L28470) → [ver.run](../engine/src/program/generate.cpp#L29172) → [Verifier::run](../engine/src/core/verify.cpp#L6666) | 为什么无 MTP 的请求也要调用验证器？ |
+| 9 | [emit_token](../engine/src/program/generate.cpp#L29433) → [DONE](../engine/src/program/generate.cpp#L30081) → [统计](../engine/src/program/generate.cpp#L30479) | 怎样核对输出 ID、结束原因和耗时？ |
 
-## 工作记录
+## 单卡执行
 
-- 本地分支 lite/qwen38-4090d-9950x。原始 trim 的 38,901 行经过 [Phase 0 和 1](PHASE_01.md) 后有 36,295 行。03fa079aa 清掉非 CUDA 后端专属分支。1c79a1410 清理未编入 Flash Next 的其他模型分支和已经无引用的 logits_selection.hpp。当前 32,494 行。保留 CUDA 构建下的操作系统适配，不保证其他构建组合可用。
+全部层在主 GPU 上执行。省略 `--layer-split` 或传 `--layer-split auto` 都使用这一布局，即使系统能看到多张卡。指定分层位置或传入非空 `--split-device` 会在模型加载前返回 2，包括同卡分段。旧配置中的 `--split-skip-if-fits` 和权重分段裁剪开关不再影响布局。
+
+入口从 32,494 行减至 30,721 行。启动时不再搜索分层位置、装载其他阶段的权重或分配它们的专家缓存。请求处理代码仍保留部分阶段接口。独立的辅助卡专家缓存选项仍可用。普通解码和投机解码继续共用 Verifier。
+
+## 历史工作记录（单卡裁剪前）
+
+- 本地分支 lite/qwen38-4090d-9950x。原始 trim 的 38,901 行经过 [Phase 0 和 1](PHASE_01.md) 后有 36,295 行。03fa079aa 清掉非 CUDA 后端专属分支。1c79a1410 清理未编入 Flash Next 的其他模型分支和已经无引用的 logits_selection.hpp。当时为 32,494 行。保留 CUDA 构建下的操作系统适配，不保证其他构建组合可用。
 - 用 Ninja 的 generate.cpp 编译参数执行 MSVC /EP。忽略空行和行首尾空白后，两个新版本和 Phase 1 都是 201,321 行，有效内容相同。最终 exe 与保留的 phase1.exe 同为 87,137,280 字节，二进制仅偏移 272、273、11008068、11008069 共四字节不同，两处都是同一时间戳变化。CTest 11/11。此阶段没有独立重跑完整 ABBA。
 - 工作树 build/gpu 下保存 baseline.exe、phase1.exe、strata.exe。原配置里 exe 指向旧版，请用 build/lite.json 启动最终版。该配置共享原 pack 和原模型。build/phase01-results.zip 保存第一轮报告和样本。build/final.json 与 build/final.log 记录最终回放。
 - 最终版从 [实测记录](PHASE_01.md) 的 fixed.json 派生 fixed256.json，把 --prefill 改为 256。使用以下命令复测。取消发生的时刻可能不同，测试跳过该条的 ID 比对，仍检查取消和重试行为。

@@ -16,3 +16,14 @@ check_cli(2 "--tokens is not supported" --tokens 1,2)
 check_cli(2 "--tokens-file is not supported" --serve --tokens-file missing)
 check_cli(2 "--max-new is not supported" --serve --max-new 1)
 check_cli(2 "unknown argument" --serve --dump-logits unused)
+
+# Explicit placements must fail before CUDA initialization, including a same-device split.
+check_cli(2 "all layers on one GPU" --serve --layer-split 12)
+check_cli(2 "all layers on one GPU" --serve --layer-split 12 --split-device 0)
+check_cli(2 "all layers on one GPU" --serve --layer-split auto --split-device 1)
+check_cli(2 "all layers on one GPU" --serve --split-device 1)
+
+# Use the next startup diagnostic to check accepted configurations without a GPU or pack.
+set(ENV{STRATA_EXP_MODE} "99")
+check_cli(2 "invalid STRATA_EXP_MODE" --serve)
+check_cli(2 "invalid STRATA_EXP_MODE" --serve --layer-split auto --split-skip-if-fits)
