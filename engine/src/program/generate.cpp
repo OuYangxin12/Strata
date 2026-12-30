@@ -4578,6 +4578,446 @@ static std::optional<CudaDefaults> initialize_cuda_providers(strata::cuda_provid
     return defaults;
 }
 
+// Normalize the KV format once for both the attention kernels and memory planner.
+static std::optional<strata::memory::KvFormat> configure_kv_cache(Options& o) {
+    if (o.kv == "q4") o.kv = "q4_0";
+#if defined(STRATA_KV_FP8)
+    // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
+    if (o.kv != "fp16" && o.kv != "bf16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, bf16, int8, fp8, q4_0 or k8v4\n");
+        return std::nullopt;
+    }
+    strata::kernels::kv_set_fp8(o.kv == "fp8");
+    strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
+#else
+    if (o.kv != "fp16" && o.kv != "bf16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, bf16, int8, q4_0 or k8v4\n");
+        return std::nullopt;
+    }
+    strata::core::qsa_set_kv_int8(o.kv == "int8");
+#endif
+    const strata::memory::KvFormat selected_kv =
+        strata::memory::kv_format(o.kv).value_or(o.kv == "fp8" ? strata::memory::KvFormat::Int8
+                                                               : strata::memory::KvFormat::Fp16);
+    strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
+    // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
+    const char* kv_rot = ::strata::program::RuntimeConfig::value("STRATA_KV_ROT");
+    strata::core::qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
+    if (kv_rot != nullptr && kv_rot[0] == '1' && o.kv == "int8")
+        std::fprintf(stderr, "strata generate: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
+    strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
+    if (o.kv_resident < 0) {
+        std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
+        return std::nullopt;
+    }
+    strata::core::qsa_set_kv_resident(o.kv_resident);
+    return selected_kv;
+}
+
+// Keep lookup and model draft limits consistent with the compiled verifier.
+// Preserve the CLI distinction between invalid options and a window that cannot fit.
+static int configure_draft_windows(Options& o, strata::spec::linear::Mode linear_mode) {
+    // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
+    // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
+    // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
+    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+        o.mtp_max_t = o.spec;
+        const int s_lim = (strata::core::r9700_q4_active() || strata::core::kqp_draft_active()
+                          ) ? (int) strata::kernels::kVerifyLongT : 8;
+        o.spec = std::min(o.spec + 2, s_lim);   // kVerifyMaxT
+    }
+    // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
+    // build: rewrites and agent edit turns +11..14%, prose and code within noise); --lookup-max-t 0 or STRATA_LOOKUP_MAX_T=0 turns it off.  The wide
+    // builds (HIP, 16 rows), a layer split, --batch, DFlash2 and --lookup-chain keep the old windows.
+    const bool linear_on = linear_mode != strata::spec::linear::Mode::off;
+    if (linear_on && (!o.serve || linear_mode == strata::spec::linear::Mode::invalid ||
+                      ::strata::program::RuntimeConfig::value("STRATA_FOLLOW") || ::strata::program::RuntimeConfig::value("STRATA_SPEC_PROB") ||
+                      ::strata::program::RuntimeConfig::value("STRATA_DRAFT_COSTS_LEARN") ||
+                      !strata::core::serve_stop_bound_on(::strata::program::RuntimeConfig::value("STRATA_SERVE_STOP_BOUND")))) {
+        std::fprintf(stderr, "strata linear: requires a supported, greedy serving configuration with stop bounds\n");
+        return 2;
+    }
+    if (o.lookup_max_t < 0) {
+        const char* lme = ::strata::program::RuntimeConfig::value("STRATA_LOOKUP_MAX_T");
+        const bool env_off = lme != nullptr && lme[0] == '0';
+        const bool narrow = strata::kernels::kVerifyMaxT == strata::kernels::kVerifyNarrowT;
+        strata::core::LookupDefaultIn ld;
+        ld.env_off = env_off, ld.narrow_window = narrow, ld.serve = o.serve, ld.multi_gpu = false;
+        ld.layer_split = false, ld.batch = o.batch > 1, ld.dflash2 = o.draft == "dflash2";
+        ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
+        o.lookup_max_t = strata::core::default_lookup_max_t(ld);
+    }
+    // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
+    // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
+    // STRATA_GDN_SPLIT=1) clamp the lookup window; never exit.
+    if (o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
+        const char* gs = ::strata::program::RuntimeConfig::value("STRATA_GDN_SPLIT");
+        const auto fix = strata::core::gdn_split_window_fix(gs != nullptr && std::atoi(gs) > 0, strata::core::gdn_split_is_default(),
+                                                           o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
+        if (fix.drop_default_split) {
+#if defined(_WIN32)
+            _putenv_s("STRATA_GDN_SPLIT", "");
+#else
+            unsetenv("STRATA_GDN_SPLIT");
+#endif
+            strata::core::gdn_split_default_flag() = false;
+            std::fprintf(stderr, "strata generate: STRATA_GDN_SPLIT=1 (the sm_70 default) is dropped: a --lookup-max-t %d window is wider than this build's %d rows "
+                                 "and needs the batched GDN commit (STRATA_GDN_SPLIT=1 with --lookup-max-t %d, or a -DSTRATA_WINDOW_MAX_T=16 build, keeps the switch)\n",
+                         o.lookup_max_t, (int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kVerifyMaxT);
+        } else if (fix.lookup_max_t != o.lookup_max_t) {
+            std::fprintf(stderr, "strata generate: STRATA_GDN_SPLIT=1 holds %d rows per window: --lookup-max-t %d is clamped to %d (unset STRATA_GDN_SPLIT for the wide window)\n",
+                         (int) strata::kernels::kVerifyMaxT, o.lookup_max_t, fix.lookup_max_t);
+            o.lookup_max_t = fix.lookup_max_t;
+        }
+    }
+    {
+        const int df2_max_row = (strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
+                                    ? (int) strata::kernels::kVerifyLongT
+                                    : strata::core::Dflash2Drafter::kRows;
+        const int capped = strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, df2_max_row);
+        if (capped != o.lookup_max_t) {
+            std::fprintf(stderr, "strata generate: DFlash2 takes %d rows per round: --lookup-max-t %d is clamped to %d\n",
+                         df2_max_row, o.lookup_max_t, capped);
+            o.lookup_max_t = capped;
+        }
+    }
+    if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
+        if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
+        o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
+    }
+    // --lookup-chain (opt-in): the MTP keeps its windows; a lookup chained after its drafts may lengthen one by up to K.
+    // Sized from the cap actually in force: the suffix block above may already have raised --spec to --spec+2, so sizing
+    // from mtp_max_t left K=1 and K=2 with a window identical to not passing the flag at all.
+    if (o.lookup_chain > 0 && o.spec >= 2) {
+        if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
+        const int chain_base = o.spec;
+        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, 8));  // kVerifyNarrowT
+    }
+    // A speculative (solo) window holds at most kVerifyNarrowT rows: the hand-offs, the penalty history and the drafters'
+    // buffers are sized for that.  Only a plain --batch forms the wider windows of a build with kVerifyMaxT > 8.
+    // (--lookup-max-t: a prompt-lookup window may be longer, up to kVerifyLongT; the MTP drafts stay at mtp_max_t)
+    const int spec_cap = ((o.lookup_max_t > 0 && o.suffix_draft > 0) || strata::core::r9700_q4_active() || strata::core::kqp_draft_active() ||
+                          (o.draft == "dflash2" && strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
+                         ) ? (int) strata::kernels::kVerifyLongT : (int) strata::kernels::kVerifyNarrowT;
+    if (o.spec > spec_cap) {
+        std::fprintf(stderr, "strata generate: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
+        return 1;
+    }
+    // dflash2-kern: right after the start the resident experts are the profile's, not this text's; a speculative round carries
+    // 2-5 tokens, so the adaptive tier (one swap round per adapt_every VERIFY rounds) learned the text 2-5 times slower per
+    // token.  For the first STRATA_SPEC_ADAPT_WARM rounds it swaps every STRATA_SPEC_ADAPT_EVERY rounds (set per card by
+    // nv_defaults, where measured); later the normal interval.  An explicit --adapt-every is kept as it is.
+    if (!o.adapt_every_given && o.spec >= 2 && o.adapt_every > 0) {
+        const char* e = ::strata::program::RuntimeConfig::value("STRATA_SPEC_ADAPT_EVERY");
+        const char* w = ::strata::program::RuntimeConfig::value("STRATA_SPEC_ADAPT_WARM");
+        const int n = e ? std::atoi(e) : 0;
+        const long long wr = w ? std::atoll(w) : 0;
+        if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
+    }
+    return 0;
+}
+
+// Resolve split GGUF paths before validating the PLE and head files.
+static bool resolve_model_files(Options& o) {
+    if (!o.native_preset.empty()) {
+        try {
+            // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
+            // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
+            o.native_shards = strata::gguf_split_paths(o.native_preset);
+            // a model family Strata recognises but has no engine path for yet (Qwen3.6-35B-A3B) is refused here,
+            // with a message that says so, before anything else about the file is judged
+            {
+                const strata::GgufFile meta(o.native_shards.front());
+                const std::string why = strata::model_family_not_supported(strata::model_family(meta));
+                if (strata::model_family(meta) != strata::ModelFamily::Unknown && !why.empty()) {
+                    std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), why.c_str());
+                    return false;
+                }
+            }
+            // --ple-gguf defaults to the shard that holds the PLE table, found by name: shard 2 of the ISTA files
+            // and of Unsloth's UD-Q4_K_XL, shard 1 of Swift's
+            {
+                const strata::GgufModel model(o.native_shards);
+                if (o.ple_gguf.empty() && !o.no_ple) {
+                    size_t at = 0;
+                    if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
+                }
+                // Guard Blackwell W4A4 against uncalibrated NVFP4 weights lacking `<stem>.input_scale`.
+                bool any_nvfp4_exp = false;
+                bool missing_input_scale = false;
+                for (size_t si = 0; si < model.size(); ++si) {
+                    for (const auto& t : model.shard(si).tensors()) {
+                        if (t.type == static_cast<uint32_t>(strata::quant::Type::NVFP4) &&
+                            strata::quant::nvfp4_layer_eligible(t.name)) {
+                            any_nvfp4_exp = true;
+                            if (model.find_input_scale_for(t.name) == nullptr) missing_input_scale = true;
+                        }
+                    }
+                }
+                if (any_nvfp4_exp) {
+                    strata::prefill::fp4_tc::set_model_has_input_scale(!missing_input_scale);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
+            return false;
+        }
+        if (o.no_ple || o.ple_gguf.empty()) {
+            std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too), and no "
+                                 "shard of the model holds per_layer_token_embd.weight\n");
+            return false;
+        }
+        o.stream_token = true;
+        o.gr_native_mmvf = true;
+        o.native_bf16 = o.native_bf16_extra = true;
+        o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
+        o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
+        if (o.native_dense_gguf.empty()) {
+            // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
+            // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
+            o.native_dense_gguf = o.native_shards;
+            // a PLE-only table holds no projections (strata::kernels::ple_gguf_table_only says which files are one)
+            bool ple_only = false;
+            try {
+                strata::GgufFile pg(o.ple_gguf);
+                ple_only = strata::kernels::ple_gguf_table_only(pg);
+            } catch (const std::exception&) {}
+            // The PLE shard is often kept on another disk, so --ple-gguf can name the same file that the split
+            // discovery found beside --native, through a different path (a symlink, a bind mount, a second mount
+            // point). Compare file identity, not the path string: admitting one split.no twice makes NativeDense
+            // refuse the model with "duplicate split shard number", which names the split metadata instead of the
+            // repeated shard.
+            auto same_shard = [](const std::string& a, const std::string& b) {
+                if (a == b) return true;
+                std::error_code ec;
+                const bool same = std::filesystem::equivalent(a, b, ec);
+                return !ec && same;
+            };
+            const bool ple_present = std::any_of(o.native_dense_gguf.begin(), o.native_dense_gguf.end(),
+                                                 [&](const std::string& s) { return same_shard(s, o.ple_gguf); });
+            if (!ple_only && !ple_present)
+                o.native_dense_gguf.push_back(o.ple_gguf);
+        }
+        // CUDA, a file that carries the hyper-connection projections as Q8_0 (Unsloth's UD-* files): the Q8_0 read is on by default (owner yes
+        // 2026-11-07; was setup's unsloth_default_env, "closer to the file and faster").  The GSQ-RCO packs keep them BF16 and stay as they were.
+        // STRATA_HC_Q8=0 turns it off; a value the user set is kept.  Before the first read of the switch (the dense load below).
+        strata::core::NativeDense::apply_hc_q8_default(o.native_dense_gguf);
+        // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
+        // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    }
+    if (o.no_ple && !o.ple_gguf.empty()) {
+        std::fprintf(stderr, "strata generate: --no-ple and --ple-gguf are mutually exclusive\n");
+        return false;
+    }
+    if (o.native_ple_postops && o.no_ple) {
+        std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
+        return false;
+    }
+    if (!o.no_ple && o.ple_gguf.empty()) {
+        std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
+        return false;
+    }
+    return true;
+}
+
+// Validate user ranges before model metadata supplies the remaining RoPE defaults.
+static std::optional<strata::kernels::RopeScaling> validate_context(const Options& o) {
+    // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
+    if (o.max_context > 2147483647LL - 8) {
+        std::fprintf(stderr, "strata generate: --max-context must be below 2^31\n");
+        return std::nullopt;
+    }
+    if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
+        o.tokens.size() > (size_t) (o.max_context - o.max_new)) {
+        std::fprintf(stderr, "strata serve: --max-context must fit the prompt and generation\n");
+        return std::nullopt;
+    }
+    // THE ROPE KNOBS (rope_scaling.hpp).  Anything invalid dies here, at second zero, rather than becoming a
+    // NaN angle inside one of the twelve QSA layers.  Only the RANGES are checked - the config itself is
+    // resolved after the model file has had its say, right before session_init.
+    strata::kernels::RopeScaling rope_cfg;   // type filled here; the rest at the resolution below
+    {
+        using RST = strata::kernels::RopeScalingType;
+        // an absent --rope-scaling (the empty default) leaves the type to the model file's rope keys,
+        // resolved below; anything present must be one of the three names
+        if (o.rope_scaling == "none") rope_cfg.type = RST::None;
+        else if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
+        else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
+        else if (!o.rope_scaling.empty()) {
+            std::fprintf(stderr, "strata generate: --rope-scaling must be none, linear or yarn (got '%s')\n",
+                         o.rope_scaling.c_str());
+            return std::nullopt;
+        }
+        // every knob FINITE first: `atof("nan")` is NaN, and a NaN passes every range comparison below
+        for (const double v : {o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor,
+                               o.yarn_attn_factor, o.yarn_beta_fast, o.yarn_beta_slow})
+            if (!std::isfinite(v)) {
+                std::fprintf(stderr, "strata generate: a rope scaling knob is not a finite number (%g)\n", v);
+                return std::nullopt;
+            }
+        // 0 is the absent default; an explicit factor must extend, not shrink
+        if (o.rope_scale != 0 && o.rope_scale < 1.0) {
+            std::fprintf(stderr, "strata generate: --rope-scale %g must be >= 1 (it extends the context, not shrinks it)\n",
+                         o.rope_scale);
+            return std::nullopt;
+        }
+        if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0) {
+            std::fprintf(stderr, "strata generate: --rope-freq-base must be a base above 1 (0 = the model's)\n");
+            return std::nullopt;
+        }
+        if (o.rope_freq_scale < 0 || o.yarn_orig_ctx < 0 || o.yarn_ext_factor < -1.0 || o.yarn_attn_factor <= 0 ||
+            o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0) {
+            std::fprintf(stderr, "strata generate: invalid rope scaling knob (see usage: --yarn-ext-factor <0 = auto, "
+                                 "--yarn-orig-ctx 0 = default, the rest positive)\n");
+            return std::nullopt;
+        }
+    }
+    return rope_cfg;
+}
+
+// Reject incompatible sampling, expert placement and native execution options.
+static bool prepare_execution_options(Options& o) {
+    if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) ||
+        o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
+        o.pool_workers < 0 || std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
+                                           [](int slots) { return slots < 0; }) ||
+        (o.expert_cache_remote[1] > 0 && o.expert_cache_remote[0] == 0) ||
+        (o.expert_cache_remote[2] > 0 && o.expert_cache_remote[1] == 0)) {
+        std::fprintf(stderr, "strata generate: invalid sampling or resource parameter\n");
+        return false;
+    }
+    if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
+        std::fprintf(stderr, "strata generate: --expert-cache-remote-placement must be stripe or layer\n");
+        return false;
+    }
+    if (o.remote_expert_opt && !o.serve) {
+        std::fprintf(stderr, "strata generate: --remote-expert-opt requires --serve\n");
+        return false;
+    }
+    // The peer tier already caches experts on the secondary device.
+    if (peer_on(o) && o.expert_cache_remote[0] > 0) {
+        std::fprintf(stderr, "strata generate: --peer-device cannot be combined with --expert-cache-device1..3\n");
+        return false;
+    }
+
+    if (o.native_flash_attn_short && o.max_context > 256) {
+        std::fprintf(stderr, "strata generate: --native-flash-attn-short requires --max-context <=256\n");
+        return false;
+    }
+    if (o.native_flash_attn_short && (o.gpu_only_full || o.graph_only || o.gpu_stages)) {
+        std::fprintf(stderr, "strata generate: --native-flash-attn-short requires the normal decode loop for status validation\n");
+        return false;
+    }
+    if (!o.native_head_gguf.empty()) {
+        try {
+            o.native_head_shards = o.native_head_gguf == o.native_preset ? o.native_shards
+                                                                         : strata::gguf_split_paths(o.native_head_gguf);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata generate: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
+            return false;
+        }
+    }
+    if (o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
+        std::fprintf(stderr, "strata generate: --native-ple-key requires PLE and --native-dense-gguf\n");
+        return false;
+    }
+    if (o.cpu_oracle_q8_0 && (o.expert_cache != 0 || !o.expert_profile.empty())) {
+        std::fprintf(stderr, "strata generate: --cpu-oracle-q8-0 cannot be combined with --expert-cache or --expert-profile until the GPU expert contract matches\n");
+        return false;
+    }
+    return true;
+}
+
+// Refuse an unsupported CPU instruction set before invoking expert kernels.
+static bool configure_cpu_experts(const Options& o) {
+    strata::kernels::cpu::expert_set_oracle_q8_0(o.cpu_oracle_q8_0);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    // ... and nothing runs on a CPU without AVX2: every CPU expert kernel is AVX2 at least (the AVX-512 ones are
+    // chosen above it), and so is ggml-cpu in the release build, which the native pack's layout load initializes
+    // next.  Refused here, by name, rather than an illegal instruction in the first expert.
+    // The experimental older-CPU build (STRATA_ISA_FLOOR=avx|none, compiled on that PC; #394 #595 #623) has ggml-cpu
+    // for that floor, so a native pack's experts run there on ggml-cpu (every AVX2 kernel is behind cpu_avx2_ok).
+    const char* isa_floor = strata::kernels::cpu::isa_floor_build();
+    if (!strata::kernels::cpu::cpu_avx2_ok() && isa_floor[0] == '\0') {
+        std::fprintf(stderr, "strata generate: this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
+                             "CPU expert kernels need; Strata runs on Intel Haswell (2013), AMD Zen (2017) or newer. "
+                             "Older CPUs are EXPERIMENTAL and slow: setup compiles an engine for them on this PC "
+                             "(STRATA_ISA_FLOOR, see \"Older CPUs\" in docs/INSTALL.md)\n",
+                     strata::kernels::cpu::cpu_name().c_str());
+        return false;
+    }
+    if (isa_floor[0] != '\0') {
+        const bool avx_floor = std::strcmp(isa_floor, "avx") == 0;
+        if (avx_floor ? !strata::kernels::cpu::cpu_avx1_ok() : !strata::kernels::cpu::cpu_sse42_ok()) {
+            std::fprintf(stderr, "strata generate: this engine is the older-CPU build for %s, which this CPU (%s) does "
+                                 "not have%s\n", avx_floor ? "AVX" : "SSE4.2 with POPCNT",
+                         strata::kernels::cpu::cpu_name().c_str(),
+                         avx_floor ? "; compile it with STRATA_ISA_FLOOR=none" : "");
+            return false;
+        }
+        if (!strata::kernels::cpu::cpu_avx2_ok())
+            std::fprintf(stderr, "strata generate: EXPERIMENTAL older-CPU build (ggml-cpu for %s): this CPU has no AVX2, "
+                                 "so the CPU's experts run on ggml-cpu's kernels - expect it to be slow\n", isa_floor);
+        else
+            std::fprintf(stderr, "strata generate: this is the older-CPU build (ggml-cpu for %s); this CPU has AVX2, "
+                                 "and the normal build is faster on it\n", isa_floor);
+    }
+
+#else
+    if (o.cpu_oracle_q8_0) {
+        std::fprintf(stderr, "strata generate: --cpu-oracle-q8-0 is the x86 Q8_0 activation contract; this CPU uses the "
+                             "scalar quantizer\n");
+        return false;
+    }
+#endif
+    return true;
+}
+
+// Check every layer against this build before allocating expert storage.
+static bool load_expert_layout(const Options& o, const CudaDefaults& defaults) {
+    std::string err;
+    const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
+    if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        std::fflush(stderr);
+        return false;
+    }
+    // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
+    // anything is allocated: an unsupported down type used to exit from inside the first verify window, and
+    // an unsupported dequant type left the prompt path's fp16 buffer unwritten.
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[(size_t) l];
+        if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
+            std::fprintf(stderr, "strata generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
+                                 "engine has no GPU kernels for\n", (long long) l,
+                         strata::gguf_type_name((uint32_t) f.gu_type), strata::gguf_type_name((uint32_t) f.d_type),
+                         f.gu_type, f.d_type);
+            return false;
+        }
+    }
+    if (defaults.kq_line_pending && lay.native) {
+        std::vector<std::pair<int, int>> kq_types;
+        kq_types.reserve(lay.fmt.size());
+        for (const auto& f : lay.fmt) kq_types.emplace_back(f.gu_type, f.d_type);
+        if (strata::core::nv_kq_line_wanted(kq_types))
+            std::fprintf(stderr, "%s\n", strata::core::nv_kq_default_line(defaults.kq_line_fused, kMmqBuilt).c_str());
+    }
+    // APR (prism.hadamard) packs: every expert path rotates its activations (CPU pool: native_quant_act / _h;
+    // GPU verify, remote GPUs, prompt FP16 path: hadamard_rows).  Validated end to end on CUDA (sm_86, sm_89 with
+    // a two-GPU layer split and peer decode, sm_120) and on HIP gfx1151 and gfx1201 (R9700: Gyro-S speed gate and
+    // forced-token KL against the FP16 path, 11-13).  Other HIP architectures run the same
+    // kernels but have not been run end to end with such a pack: said here, not refused (the P2P prompt peer
+    // says the same in Prefill::set_peer).  The former opt-in STRATA_APR is no longer read.
+    if (strata::kernels::cpu::hadamard_spec().any()) {
+        std::fprintf(stderr, "strata generate: APR pack: Hadamard-folded experts (block %d)\n",
+                     strata::kernels::cpu::hadamard_spec().block);
+    }
+    return true;
+}
+
 static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** argv) {
     const bool self_commit_held_back = apply_batch_and_draft_defaults(o);
     strata::cuda_provider::DeviceProviders cuda_providers;
@@ -4669,432 +5109,33 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
-    if (o.kv == "q4") o.kv = "q4_0";
-#if defined(STRATA_KV_FP8)
-    // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
-    if (o.kv != "fp16" && o.kv != "bf16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, bf16, int8, fp8, q4_0 or k8v4\n");
-        return 2;
-    }
-    strata::kernels::kv_set_fp8(o.kv == "fp8");
-    strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
-#else
-    if (o.kv != "fp16" && o.kv != "bf16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, bf16, int8, q4_0 or k8v4\n");
-        return 2;
-    }
-    strata::core::qsa_set_kv_int8(o.kv == "int8");
-#endif
-    const strata::memory::KvFormat selected_kv =
-        strata::memory::kv_format(o.kv).value_or(o.kv == "fp8" ? strata::memory::KvFormat::Int8
-                                                               : strata::memory::KvFormat::Fp16);
-    strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
-    // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
-    // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
-    const char* kv_rot = ::strata::program::RuntimeConfig::value("STRATA_KV_ROT");
-    strata::core::qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
-    if (kv_rot != nullptr && kv_rot[0] == '1' && o.kv == "int8")
-        std::fprintf(stderr, "strata generate: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
-    strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
-    if (o.kv_resident < 0) {
-        std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
-        return 2;
-    }
-    strata::core::qsa_set_kv_resident(o.kv_resident);
-    // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
-    // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
-    // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
-        o.mtp_max_t = o.spec;
-        const int s_lim = (strata::core::r9700_q4_active() || strata::core::kqp_draft_active()
-                          ) ? (int) strata::kernels::kVerifyLongT : 8;
-        o.spec = std::min(o.spec + 2, s_lim);   // kVerifyMaxT
-    }
-    // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
-    // build: rewrites and agent edit turns +11..14%, prose and code within noise); --lookup-max-t 0 or STRATA_LOOKUP_MAX_T=0 turns it off.  The wide
-    // builds (HIP, 16 rows), a layer split, --batch, DFlash2 and --lookup-chain keep the old windows.
+    const auto kv = configure_kv_cache(o);
+    if (!kv) return 2;
+
+
     const char* linear_source = ::strata::program::RuntimeConfig::value("STRATA_DRAFT_METHOD");
     const auto linear_mode = strata::spec::linear::parse(linear_source);
     const bool linear_on = linear_mode != strata::spec::linear::Mode::off;
-    if (linear_on && (!o.serve || linear_mode == strata::spec::linear::Mode::invalid ||
-                      ::strata::program::RuntimeConfig::value("STRATA_FOLLOW") || ::strata::program::RuntimeConfig::value("STRATA_SPEC_PROB") ||
-                      ::strata::program::RuntimeConfig::value("STRATA_DRAFT_COSTS_LEARN") ||
-                      !strata::core::serve_stop_bound_on(::strata::program::RuntimeConfig::value("STRATA_SERVE_STOP_BOUND")))) {
-        std::fprintf(stderr, "strata linear: requires a supported, greedy serving configuration with stop bounds\n");
-        return 2;
-    }
-    if (o.lookup_max_t < 0) {
-        const char* lme = ::strata::program::RuntimeConfig::value("STRATA_LOOKUP_MAX_T");
-        const bool env_off = lme != nullptr && lme[0] == '0';
-        const bool narrow = strata::kernels::kVerifyMaxT == strata::kernels::kVerifyNarrowT;
-        strata::core::LookupDefaultIn ld;
-        ld.env_off = env_off, ld.narrow_window = narrow, ld.serve = o.serve, ld.multi_gpu = multi_gpu;
-        ld.layer_split = false, ld.batch = o.batch > 1, ld.dflash2 = o.draft == "dflash2";
-        ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
-        o.lookup_max_t = strata::core::default_lookup_max_t(ld);
-    }
-    // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
-    // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
-    // STRATA_GDN_SPLIT=1) clamp the lookup window; never exit.
-    if (o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
-        const char* gs = ::strata::program::RuntimeConfig::value("STRATA_GDN_SPLIT");
-        const auto fix = strata::core::gdn_split_window_fix(gs != nullptr && std::atoi(gs) > 0, strata::core::gdn_split_is_default(),
-                                                           o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
-        if (fix.drop_default_split) {
-#if defined(_WIN32)
-            _putenv_s("STRATA_GDN_SPLIT", "");
-#else
-            unsetenv("STRATA_GDN_SPLIT");
-#endif
-            strata::core::gdn_split_default_flag() = false;
-            std::fprintf(stderr, "strata generate: STRATA_GDN_SPLIT=1 (the sm_70 default) is dropped: a --lookup-max-t %d window is wider than this build's %d rows "
-                                 "and needs the batched GDN commit (STRATA_GDN_SPLIT=1 with --lookup-max-t %d, or a -DSTRATA_WINDOW_MAX_T=16 build, keeps the switch)\n",
-                         o.lookup_max_t, (int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kVerifyMaxT);
-        } else if (fix.lookup_max_t != o.lookup_max_t) {
-            std::fprintf(stderr, "strata generate: STRATA_GDN_SPLIT=1 holds %d rows per window: --lookup-max-t %d is clamped to %d (unset STRATA_GDN_SPLIT for the wide window)\n",
-                         (int) strata::kernels::kVerifyMaxT, o.lookup_max_t, fix.lookup_max_t);
-            o.lookup_max_t = fix.lookup_max_t;
-        }
-    }
-    {
-        const int df2_max_row = (strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
-                                    ? (int) strata::kernels::kVerifyLongT
-                                    : strata::core::Dflash2Drafter::kRows;
-        const int capped = strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, df2_max_row);
-        if (capped != o.lookup_max_t) {
-            std::fprintf(stderr, "strata generate: DFlash2 takes %d rows per round: --lookup-max-t %d is clamped to %d\n",
-                         df2_max_row, o.lookup_max_t, capped);
-            o.lookup_max_t = capped;
-        }
-    }
-    if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
-        if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
-        o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
-    }
-    // --lookup-chain (opt-in): the MTP keeps its windows; a lookup chained after its drafts may lengthen one by up to K.
-    // Sized from the cap actually in force: the suffix block above may already have raised --spec to --spec+2, so sizing
-    // from mtp_max_t left K=1 and K=2 with a window identical to not passing the flag at all.
-    if (o.lookup_chain > 0 && o.spec >= 2) {
-        if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
-        const int chain_base = o.spec;
-        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, 8));  // kVerifyNarrowT
-    }
-    // A speculative (solo) window holds at most kVerifyNarrowT rows: the hand-offs, the penalty history and the drafters'
-    // buffers are sized for that.  Only a plain --batch forms the wider windows of a build with kVerifyMaxT > 8.
-    // (--lookup-max-t: a prompt-lookup window may be longer, up to kVerifyLongT; the MTP drafts stay at mtp_max_t)
-    const int spec_cap = ((o.lookup_max_t > 0 && o.suffix_draft > 0) || strata::core::r9700_q4_active() || strata::core::kqp_draft_active() ||
-                          (o.draft == "dflash2" && strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
-                         ) ? (int) strata::kernels::kVerifyLongT : (int) strata::kernels::kVerifyNarrowT;
-    if (o.spec > spec_cap) {
-        std::fprintf(stderr, "strata generate: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
-        return 1;
-    }
-    // dflash2-kern: right after the start the resident experts are the profile's, not this text's; a speculative round carries
-    // 2-5 tokens, so the adaptive tier (one swap round per adapt_every VERIFY rounds) learned the text 2-5 times slower per
-    // token.  For the first STRATA_SPEC_ADAPT_WARM rounds it swaps every STRATA_SPEC_ADAPT_EVERY rounds (set per card by
-    // nv_defaults, where measured); later the normal interval.  An explicit --adapt-every is kept as it is.
-    if (!o.adapt_every_given && o.spec >= 2 && o.adapt_every > 0) {
-        const char* e = ::strata::program::RuntimeConfig::value("STRATA_SPEC_ADAPT_EVERY");
-        const char* w = ::strata::program::RuntimeConfig::value("STRATA_SPEC_ADAPT_WARM");
-        const int n = e ? std::atoi(e) : 0;
-        const long long wr = w ? std::atoll(w) : 0;
-        if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
-    }
+    if (const int status = configure_draft_windows(o, linear_mode)) return status;
     strata::core::layer_set_shared_early(!o.shared_late);
-    if (!o.native_preset.empty()) {
-        try {
-            // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
-            // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
-            o.native_shards = strata::gguf_split_paths(o.native_preset);
-            // a model family Strata recognises but has no engine path for yet (Qwen3.6-35B-A3B) is refused here,
-            // with a message that says so, before anything else about the file is judged
-            {
-                const strata::GgufFile meta(o.native_shards.front());
-                const std::string why = strata::model_family_not_supported(strata::model_family(meta));
-                if (strata::model_family(meta) != strata::ModelFamily::Unknown && !why.empty()) {
-                    std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), why.c_str());
-                    return 2;
-                }
-            }
-            // --ple-gguf defaults to the shard that holds the PLE table, found by name: shard 2 of the ISTA files
-            // and of Unsloth's UD-Q4_K_XL, shard 1 of Swift's
-            {
-                const strata::GgufModel model(o.native_shards);
-                if (o.ple_gguf.empty() && !o.no_ple) {
-                    size_t at = 0;
-                    if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
-                }
-                // Guard Blackwell W4A4 against uncalibrated NVFP4 weights lacking `<stem>.input_scale`.
-                bool any_nvfp4_exp = false;
-                bool missing_input_scale = false;
-                for (size_t si = 0; si < model.size(); ++si) {
-                    for (const auto& t : model.shard(si).tensors()) {
-                        if (t.type == static_cast<uint32_t>(strata::quant::Type::NVFP4) &&
-                            strata::quant::nvfp4_layer_eligible(t.name)) {
-                            any_nvfp4_exp = true;
-                            if (model.find_input_scale_for(t.name) == nullptr) missing_input_scale = true;
-                        }
-                    }
-                }
-                if (any_nvfp4_exp) {
-                    strata::prefill::fp4_tc::set_model_has_input_scale(!missing_input_scale);
-                }
-            }
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
-            return 2;
-        }
-        if (o.no_ple || o.ple_gguf.empty()) {
-            std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too), and no "
-                                 "shard of the model holds per_layer_token_embd.weight\n");
-            return 2;
-        }
-        o.stream_token = true;
-        o.gr_native_mmvf = true;
-        o.native_bf16 = o.native_bf16_extra = true;
-        o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
-        o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
-        if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
-        if (o.native_dense_gguf.empty()) {
-            // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
-            // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
-            o.native_dense_gguf = o.native_shards;
-            // a PLE-only table holds no projections (strata::kernels::ple_gguf_table_only says which files are one)
-            bool ple_only = false;
-            try {
-                strata::GgufFile pg(o.ple_gguf);
-                ple_only = strata::kernels::ple_gguf_table_only(pg);
-            } catch (const std::exception&) {}
-            // The PLE shard is often kept on another disk, so --ple-gguf can name the same file that the split
-            // discovery found beside --native, through a different path (a symlink, a bind mount, a second mount
-            // point). Compare file identity, not the path string: admitting one split.no twice makes NativeDense
-            // refuse the model with "duplicate split shard number", which names the split metadata instead of the
-            // repeated shard.
-            auto same_shard = [](const std::string& a, const std::string& b) {
-                if (a == b) return true;
-                std::error_code ec;
-                const bool same = std::filesystem::equivalent(a, b, ec);
-                return !ec && same;
-            };
-            const bool ple_present = std::any_of(o.native_dense_gguf.begin(), o.native_dense_gguf.end(),
-                                                 [&](const std::string& s) { return same_shard(s, o.ple_gguf); });
-            if (!ple_only && !ple_present)
-                o.native_dense_gguf.push_back(o.ple_gguf);
-        }
-        // CUDA, a file that carries the hyper-connection projections as Q8_0 (Unsloth's UD-* files): the Q8_0 read is on by default (owner yes
-        // 2026-11-07; was setup's unsloth_default_env, "closer to the file and faster").  The GSQ-RCO packs keep them BF16 and stay as they were.
-        // STRATA_HC_Q8=0 turns it off; a value the user set is kept.  Before the first read of the switch (the dense load below).
-        strata::core::NativeDense::apply_hc_q8_default(o.native_dense_gguf);
-        // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
-        // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
-    }
-    if (o.no_ple && !o.ple_gguf.empty()) {
-        std::fprintf(stderr, "strata generate: --no-ple and --ple-gguf are mutually exclusive\n");
-        return 2;
-    }
-    if (o.native_ple_postops && o.no_ple) {
-        std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
-        return 2;
-    }
-    if (!o.no_ple && o.ple_gguf.empty()) {
-        std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
-        return 2;
-    }
-    // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
-    if (o.max_context > 2147483647LL - 8) {
-        std::fprintf(stderr, "strata generate: --max-context must be below 2^31\n");
-        return 2;
-    }
-    if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
-        o.tokens.size() > (size_t) (o.max_context - o.max_new)) {
-        std::fprintf(stderr, "strata serve: --max-context must fit the prompt and generation\n");
-        return 2;
-    }
-    // THE ROPE KNOBS (rope_scaling.hpp).  Anything invalid dies here, at second zero, rather than becoming a
-    // NaN angle inside one of the twelve QSA layers.  Only the RANGES are checked - the config itself is
-    // resolved after the model file has had its say, right before session_init.
-    strata::kernels::RopeScaling rope_cfg;   // type filled here; the rest at the resolution below
-    {
-        using RST = strata::kernels::RopeScalingType;
-        // an absent --rope-scaling (the empty default) leaves the type to the model file's rope keys,
-        // resolved below; anything present must be one of the three names
-        if (o.rope_scaling == "none") rope_cfg.type = RST::None;
-        else if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
-        else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
-        else if (!o.rope_scaling.empty()) {
-            std::fprintf(stderr, "strata generate: --rope-scaling must be none, linear or yarn (got '%s')\n",
-                         o.rope_scaling.c_str());
-            return 2;
-        }
-        // every knob FINITE first: `atof("nan")` is NaN, and a NaN passes every range comparison below
-        for (const double v : {o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor,
-                               o.yarn_attn_factor, o.yarn_beta_fast, o.yarn_beta_slow})
-            if (!std::isfinite(v)) {
-                std::fprintf(stderr, "strata generate: a rope scaling knob is not a finite number (%g)\n", v);
-                return 2;
-            }
-        // 0 is the absent default; an explicit factor must extend, not shrink
-        if (o.rope_scale != 0 && o.rope_scale < 1.0) {
-            std::fprintf(stderr, "strata generate: --rope-scale %g must be >= 1 (it extends the context, not shrinks it)\n",
-                         o.rope_scale);
-            return 2;
-        }
-        if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0) {
-            std::fprintf(stderr, "strata generate: --rope-freq-base must be a base above 1 (0 = the model's)\n");
-            return 2;
-        }
-        if (o.rope_freq_scale < 0 || o.yarn_orig_ctx < 0 || o.yarn_ext_factor < -1.0 || o.yarn_attn_factor <= 0 ||
-            o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0) {
-            std::fprintf(stderr, "strata generate: invalid rope scaling knob (see usage: --yarn-ext-factor <0 = auto, "
-                                 "--yarn-orig-ctx 0 = default, the rest positive)\n");
-            return 2;
-        }
-    }
-    if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) ||
-        o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
-        o.pool_workers < 0 || std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
-                                           [](int slots) { return slots < 0; }) ||
-        (o.expert_cache_remote[1] > 0 && o.expert_cache_remote[0] == 0) ||
-        (o.expert_cache_remote[2] > 0 && o.expert_cache_remote[1] == 0)) {
-        std::fprintf(stderr, "strata generate: invalid sampling or resource parameter\n");
-        return 2;
-    }
-    if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
-        std::fprintf(stderr, "strata generate: --expert-cache-remote-placement must be stripe or layer\n");
-        return 2;
-    }
-    if (o.remote_expert_opt && !o.serve) {
-        std::fprintf(stderr, "strata generate: --remote-expert-opt requires --serve\n");
-        return 2;
-    }
-    // The peer tier already caches experts on the secondary device.
-    if (peer_on(o) && o.expert_cache_remote[0] > 0) {
-        std::fprintf(stderr, "strata generate: --peer-device cannot be combined with --expert-cache-device1..3\n");
-        return 2;
-    }
 
-    if (o.native_flash_attn_short && o.max_context > 256) {
-        std::fprintf(stderr, "strata generate: --native-flash-attn-short requires --max-context <=256\n");
-        return 2;
-    }
-    if (o.native_flash_attn_short && (o.gpu_only_full || o.graph_only || o.gpu_stages)) {
-        std::fprintf(stderr, "strata generate: --native-flash-attn-short requires the normal decode loop for status validation\n");
-        return 2;
-    }
-    if (!o.native_head_gguf.empty()) {
-        try {
-            o.native_head_shards = o.native_head_gguf == o.native_preset ? o.native_shards
-                                                                         : strata::gguf_split_paths(o.native_head_gguf);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "strata generate: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
-            return 2;
-        }
-    }
-    if (o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
-        std::fprintf(stderr, "strata generate: --native-ple-key requires PLE and --native-dense-gguf\n");
-        return 2;
-    }
-    if (o.cpu_oracle_q8_0 && (o.expert_cache != 0 || !o.expert_profile.empty())) {
-        std::fprintf(stderr, "strata generate: --cpu-oracle-q8-0 cannot be combined with --expert-cache or --expert-profile until the GPU expert contract matches\n");
-        return 2;
-    }
-
-    // **BEFORE ANYTHING ELSE.**  The CPU expert kernel is AVX-512 (VNNI + VBMI) and its translation unit is
-    // compiled `/arch:AVX512`, so on a CPU without those features it does not fail - it executes an illegal
-    // instruction at some unpredictable token.  Refusing at second zero is the whole point of P2.S3's check.
-    strata::kernels::cpu::expert_set_oracle_q8_0(o.cpu_oracle_q8_0);
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    // ... and nothing runs on a CPU without AVX2: every CPU expert kernel is AVX2 at least (the AVX-512 ones are
-    // chosen above it), and so is ggml-cpu in the release build, which the native pack's layout load initializes
-    // next.  Refused here, by name, rather than an illegal instruction in the first expert.
-    // The experimental older-CPU build (STRATA_ISA_FLOOR=avx|none, compiled on that PC; #394 #595 #623) has ggml-cpu
-    // for that floor, so a native pack's experts run there on ggml-cpu (every AVX2 kernel is behind cpu_avx2_ok).
-    const char* isa_floor = strata::kernels::cpu::isa_floor_build();
-    if (!strata::kernels::cpu::cpu_avx2_ok() && isa_floor[0] == '\0') {
-        std::fprintf(stderr, "strata generate: this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
-                             "CPU expert kernels need; Strata runs on Intel Haswell (2013), AMD Zen (2017) or newer. "
-                             "Older CPUs are EXPERIMENTAL and slow: setup compiles an engine for them on this PC "
-                             "(STRATA_ISA_FLOOR, see \"Older CPUs\" in docs/INSTALL.md)\n",
-                     strata::kernels::cpu::cpu_name().c_str());
-        return 2;
-    }
-    if (isa_floor[0] != '\0') {
-        const bool avx_floor = std::strcmp(isa_floor, "avx") == 0;
-        if (avx_floor ? !strata::kernels::cpu::cpu_avx1_ok() : !strata::kernels::cpu::cpu_sse42_ok()) {
-            std::fprintf(stderr, "strata generate: this engine is the older-CPU build for %s, which this CPU (%s) does "
-                                 "not have%s\n", avx_floor ? "AVX" : "SSE4.2 with POPCNT",
-                         strata::kernels::cpu::cpu_name().c_str(),
-                         avx_floor ? "; compile it with STRATA_ISA_FLOOR=none" : "");
-            return 2;
-        }
-        if (!strata::kernels::cpu::cpu_avx2_ok())
-            std::fprintf(stderr, "strata generate: EXPERIMENTAL older-CPU build (ggml-cpu for %s): this CPU has no AVX2, "
-                                 "so the CPU's experts run on ggml-cpu's kernels - expect it to be slow\n", isa_floor);
-        else
-            std::fprintf(stderr, "strata generate: this is the older-CPU build (ggml-cpu for %s); this CPU has AVX2, "
-                                 "and the normal build is faster on it\n", isa_floor);
-    }
-
-#else
-    if (o.cpu_oracle_q8_0) {
-        std::fprintf(stderr, "strata generate: --cpu-oracle-q8-0 is the x86 Q8_0 activation contract; this CPU uses the "
-                             "scalar quantizer\n");
-        return 2;
-    }
-#endif
-
-    std::string err;
+    if (!resolve_model_files(o)) return 2;
+    auto rope = validate_context(o);
+    if (!rope) return 2;
+    auto& rope_cfg = *rope;
+    if (!prepare_execution_options(o) || !configure_cpu_experts(o)) return 2;
     if (!o.native_head_gguf.empty() && !o.stream_token) {
         std::fprintf(stderr, "--native-head-gguf requires --stream-token\n");
         return 2;
     }
-    // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
-    // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
-    // come from the model file) and runs its experts in verify windows only (--spec).
-    {
-        const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            std::fflush(stderr);
-            return 1;
-        }
-        // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
-        // anything is allocated: an unsupported down type used to exit from inside the first verify window, and
-        // an unsupported dequant type left the prompt path's fp16 buffer unwritten.
-        const auto& lay = strata::kernels::cpu::expert_layout();
-        for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
-            const auto& f = lay.fmt[(size_t) l];
-            if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
-                std::fprintf(stderr, "strata generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
-                                     "engine has no GPU kernels for\n", (long long) l,
-                             strata::gguf_type_name((uint32_t) f.gu_type), strata::gguf_type_name((uint32_t) f.d_type),
-                             f.gu_type, f.d_type);
-                return 1;
-            }
-        }
-        if (defaults->kq_line_pending && lay.native) {
-            std::vector<std::pair<int, int>> kq_types;
-            kq_types.reserve(lay.fmt.size());
-            for (const auto& f : lay.fmt) kq_types.emplace_back(f.gu_type, f.d_type);
-            if (strata::core::nv_kq_line_wanted(kq_types))
-                std::fprintf(stderr, "%s\n", strata::core::nv_kq_default_line(defaults->kq_line_fused, kMmqBuilt).c_str());
-        }
-        // APR (prism.hadamard) packs: every expert path rotates its activations (CPU pool: native_quant_act / _h;
-        // GPU verify, remote GPUs, prompt FP16 path: hadamard_rows).  Validated end to end on CUDA (sm_86, sm_89 with
-        // a two-GPU layer split and peer decode, sm_120) and on HIP gfx1151 and gfx1201 (R9700: Gyro-S speed gate and
-        // forced-token KL against the FP16 path, 11-13).  Other HIP architectures run the same
-        // kernels but have not been run end to end with such a pack: said here, not refused (the P2P prompt peer
-        // says the same in Prefill::set_peer).  The former opt-in STRATA_APR is no longer read.
-        if (strata::kernels::cpu::hadamard_spec().any()) {
-            std::fprintf(stderr, "strata generate: APR pack: Hadamard-folded experts (block %d)\n",
-                         strata::kernels::cpu::hadamard_spec().block);
-        }
-    }
+    if (!load_expert_layout(o, *defaults)) return 1;
+
+    std::string err;
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
     const auto& kv_geometry = strata::core::kCompiledGeometry;
     const strata::memory::Placement placement{multi_gpu, o.peer_device >= 0, native_pack,
         nib::any_on(), o.prefill_head_alias, o.expert_cache, int(o.batch),
-        kv_geometry.n_layers * kv_geometry.n_expert, selected_kv};
+        kv_geometry.n_layers * kv_geometry.n_expert, *kv};
     const auto environment = strata::program::RuntimeConfig::snapshot();
     const char* paired_req = environment.get("STRATA_PAIRED_Q8_W32");
     const bool paired_on = paired_req != nullptr && !std::strcmp(paired_req, "1");
