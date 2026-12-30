@@ -45,6 +45,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/swarm_mtp.hpp"
 #include "strata/core/dma_batch.hpp"
+#include "strata/program/decode_window.hpp"
 #include "strata/program/adaptive_range.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
@@ -12861,6 +12862,7 @@ int main(int argc, char** argv) {
         }
 #endif
         namespace linear = strata::spec::linear;
+        namespace decode = strata::program::decode;
         const linear::Binding binding{o.batch >= 2, use_mtp, use_df2, batch_mtp, batch_df2};
         if (linear_on && (!stages.empty() || o.draft_auto || o.lookup_chain > 0 ||
                           o.lookup_max_t > 0 || o.suffix_draft > 0 ||
@@ -26504,6 +26506,79 @@ int main(int argc, char** argv) {
                     dm.set_chain_rule(mtp.chain_rule_);
                 }
             }
+
+            // Verify one attempt. A reduced DFlash2 retry uses contiguous rows unless
+            // the linear plan explicitly requires indexed rows in the direct slot.
+            auto verify_window = [&](int rows, bool indexed, const strata::spec::TreePlan16* tree,
+                                     strata::core::PoolMultiFn pool_fn) {
+                if (indexed) {
+                    int slots[strata::kernels::kVerifyMaxT] = {};
+                    int64_t positions[strata::kernels::kVerifyMaxT] = {};
+                    for (int i = 0; i < rows; ++i) {
+                        slots[i] = direct_slot;
+                        positions[i] = p + i;
+                    }
+                    return ver.run_slot_rows(slots, rows, window.data(), positions, pool_fn, win_pool_user, outv.data(), err);
+                }
+                if (tree) return ver.run_tree16(rows, *tree, p, pool_fn, win_pool_user, outv.data(), err);
+                return ver.run(rows, window.data(), p, pool_fn, win_pool_user, outv.data(), err);
+            };
+
+            // Commit only the selected path. Other batch slots keep their existing state.
+            auto commit_window = [&](int rows, const int32_t* tree_path) {
+                if (batch_direct_slot) {
+                    std::vector<int> keep(bs.size(), 0);
+                    keep[(size_t) direct_slot] = rows;
+                    return ver.commit_slot_prefixes(keep.data(), err);
+                }
+                return tree_path ? ver.commit_tree16(tree_path, rows, err) : ver.commit(rows, err);
+            };
+
+            // Use the same EOS set for cache truncation and token delivery.
+            auto is_eos = [&](int32_t token) {
+                return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) token) != o.eos_ids.end();
+            };
+
+            // Publish committed tokens in order. A hold token can release the limit mid-window.
+            auto emit_window = [&](decode::Commit commit) {
+                bool eos = false;
+                int emit_n_gpu = 0;
+                int32_t emit_toks_gpu[64];
+                for (int i = commit.first_output; i < commit.rows && produced_n < cap_now() && !eos; ++i) {
+                    if (batch_capture && admit_slot >= 0) {
+                        if (clone_admission) {
+                            capture_copy_row(ver, i, admit_slot, produced_n, p + i, outv[(size_t) i],
+                                             pending_capture.scores);
+                            pending_capture.slot = admit_slot;
+                            pending_capture.ordinal = produced_n;
+                            pending_capture.position = p + i;
+                            pending_capture.token = outv[(size_t) i];
+                            pending_capture.valid = true;
+                        } else {
+                            capture_emitted(ver, i, admit_slot, produced_n, p + i, outv[(size_t) i]);
+                        }
+                    }
+                    emit_token(outv[(size_t) i]);
+                    if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
+                    if (dump_on) dump_ids.push_back(outv[(size_t) i]);
+                    if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i]);
+                    strata::core::progress_beat();
+                    ++produced_n;
+                    if (sfx_on) {
+                        sfx.append(outv[(size_t) i]);
+                        if (emit_n_gpu < 64) emit_toks_gpu[emit_n_gpu++] = outv[(size_t) i];
+                    }
+                    if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                    eos = is_eos(outv[(size_t) i]);
+                }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (srv_gpu_sam_on && emit_n_gpu > 0 && srv_gpu_sam.d_ring != nullptr && srv_gpu_sam_stream != nullptr) {
+                    srv_gpu_sam.ingest_host_dyn(emit_toks_gpu, emit_n_gpu, srv_gpu_sam_stream);
+                }
+#endif
+                return eos;
+            };
+
             while (!cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -26922,27 +26997,13 @@ int main(int argc, char** argv) {
                 } else if (srv_round_tree) {
                     for (int i = 0; i < T; ++i) window[(size_t) i] = srv_tree16.tok[i];
                 } else {
-                    window[0] = x;
-                    for (int i = 1; i < T_mtp; ++i)
-                        window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
-                                             : from_sfx ? sbuf[(size_t) i - 1]
-                                                        : drafts[(size_t) i - 1];
-                    for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                    const auto* candidates = from_sfx ? sbuf.data() : drafts.data();
+                    decode::stage_prefix(window.data(), x, T_mtp, merged ? ids.data() + p : nullptr,
+                                         candidates, cbuf.data(), chain_n);
                 }
-                // 1-4: a draft at a cut id (the end of the thinking, a tool call) ends the candidate there - the row
-                // holding the cut id can still be adopted, nothing past it (12: a think_end inside the window never
-                // lets the rows behind it run unconstrained)
-                if (!gm_cut.empty()) {
-                    for (int i = 1; i < T; ++i) {
-                        bool hit_cut = false;
-                        for (const int32_t c : gm_cut) hit_cut = hit_cut || window[(size_t) i] == c;
-                        if (!hit_cut) continue;
-                        if (i < T_mtp) chain_n = 0;
-                        else chain_n = i - T_mtp + 1;
-                        T = i + 1;
-                        break;
-                    }
-                }
+                // Keep the cut token itself. Later rows must wait for the next grammar reply.
+                T = decode::cut_window(window.data(), T, gm_cut);
+                chain_n = std::max(0, T - T_mtp);
                 // 3-1: the mask exchange, with this window's drafts on the MQ line.  The server looks them through
                 // the grammar and answers one mask row per draft it accepts (MK: one row, MKN: n rows); the row
                 // count is the grammar's own cap on the window.  STOP/cancel keeps its old check position.
@@ -27173,32 +27234,25 @@ int main(int argc, char** argv) {
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (any_shared_kv() && shared_kv_min_free_pages() < (int64_t) T)
                     (void) evict_idle_shared_kv((int64_t) T, -1, admit_slot, /*ignore_in_main=*/false, /*allow_evict_main=*/false);
-                const bool track_draft=!merged && !srv_round_tree && !win_forced && fol==nullptr && !gated_proposal;
+                const bool track_draft = !merged && !srv_round_tree && !win_forced && !fol && !gated_proposal;
                 DraftControl::Ticket gen_ticket{};
-                auto reserve_gen=[&]() {
-                    if(!track_draft)return true;
-                    if(gen_ticket.id) serving_control.cancel(gen_ticket);
-                    DraftControl::Budget rows{(int)WS,0,1};
-                    gen_ticket=serving_control.reserve(rows,{0,1,p,window[0]},
-                        span.width ? span.source : DraftControl::source(from_sfx,sfx_cached_src,!first_window && use_mtp,!first_window && req_df2),window.data(),T,
-                        std::min(sfx_pad,T-1),chain_n);
-                    return gen_ticket.id!=0;
+                // A retry replaces the old reservation with the shortened candidate.
+                auto reserve_gen = [&]() {
+                    if (!track_draft) return true;
+                    if (gen_ticket.id) serving_control.cancel(gen_ticket);
+                    const auto source = span.width ? span.source : DraftControl::source(
+                        from_sfx, sfx_cached_src, !first_window && use_mtp, !first_window && req_df2);
+                    DraftControl::Budget rows{(int) WS, 0, 1};
+                    gen_ticket = serving_control.reserve(rows, {0, 1, p, window[0]}, source, window.data(), T,
+                                                          std::min(sfx_pad, T - 1), chain_n);
+                    return gen_ticket.id != 0;
                 };
-                if(!reserve_gen()){std::printf("ERR serial draft reservation\n");return 1;}
-                bool run_ok = false;
-                const bool indexed = linear_on ? gen_plan.kernel == exec::Kernel::slot_rows : batch_direct_slot;
-                auto verify_direct = [&] {
-                    int d_rows[strata::kernels::kVerifyMaxT] = {};
-                    int64_t d_pos[strata::kernels::kVerifyMaxT] = {};
-                    for (int i = 0; i < T; ++i) { d_rows[i] = direct_slot; d_pos[i] = p + i; }
-                    return ver.run_slot_rows(d_rows, T, window.data(), d_pos, decode_pool_fn, win_pool_user, outv.data(), err);
-                };
-                if (indexed) {
-                    run_ok = verify_direct();
-                } else {
-                    run_ok = srv_round_tree ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
-                                            : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                if (!reserve_gen()) {
+                    std::printf("ERR serial draft reservation\n");
+                    return 1;
                 }
+                const bool indexed = linear_on ? gen_plan.kernel == exec::Kernel::slot_rows : batch_direct_slot;
+                bool run_ok = verify_window(T, indexed, srv_round_tree ? &srv_tree16 : nullptr, decode_pool_fn);
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
                     --T;
@@ -27224,10 +27278,11 @@ int main(int argc, char** argv) {
                         cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                    cudaMemcpyHostToDevice);
                     }
-                    // A smaller target window still belongs to the same direct slot.
-                    if(!reserve_gen()){std::printf("ERR serial retry reservation\n");return 1;}
-                    run_ok = linear_on && indexed ? verify_direct()
-                                                  : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                    if (!reserve_gen()) {
+                        std::printf("ERR serial retry reservation\n");
+                        return 1;
+                    }
+                    run_ok = verify_window(T, linear_on && indexed, nullptr, decode_pool_fn);
                 }
                 if (!run_ok || drive.d.failed) {
                     if (!drive.d.failed && strata::core::shared_kv_is_pool_oom_error(err) &&
@@ -27278,48 +27333,37 @@ int main(int argc, char** argv) {
                         if (!merged) valid = valid && i + 1 < T && window[(size_t) i + 1] == outv[(size_t) i];
                     }
                 }
-                int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
+                // Select valid input rows before applying the request's output limits.
                 int32_t srv_tree_path[strata::spec::TreePlan16::kMaxT] = {};
+                int accepted = 0;
                 if (linear_on && !merged) {
-                    const int selected = linear_window.greedy({0, 0, p, x}, {window.data(), outv.data(), T},
-                                                              [](int) { return true; });
-                    if (!selected) {
+                    accepted = decode::linear_rows(linear_window, {0, 0, p, x}, window.data(), outv.data(), T);
+                    if (!accepted) {
                         std::printf("ERR linear GEN source or row count\n");
                         return 1;
                     }
-                    a = selected - 1;
                 } else if (srv_round_tree) {
-                    int32_t srv_tree_emitted[strata::spec::TreePlan16::kMaxT] = {};
-                    a = strata::spec::walk_tree16_greedy(srv_tree16, T, outv.data(), srv_tree_path, srv_tree_emitted);
-                    if (srv_dink_on) srv_dink.observe_tree_path(srv_tree_path, a + 1, T);
-                    for (int i = 0; i <= a; ++i) {
-                        outv[(size_t) i] = srv_tree_emitted[i];
-                        window[(size_t) i] = srv_tree16.tok[srv_tree_path[i]];
-                    }
+                    accepted = decode::tree_rows(srv_tree16, T, window.data(), outv.data(), srv_tree_path);
+                    if (srv_dink_on) srv_dink.observe_tree_path(srv_tree_path, accepted, T);
                 } else {
-                    while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                    accepted = decode::prefix_rows(window.data(), outv.data(), T, merged);
                 }
                 if (gm_on) ver.set_token_mask(nullptr, 0);
-                a = strata::core::mask_cut_accepted(outv.data(), a, gm_cut);   // free window: nothing past </think>
-                if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
-                    std::vector<int32_t> fol_tg((size_t) a + 1, -1);
-                    for (int i = 0; i <= a; ++i) {
+                const int last_valid = strata::core::mask_cut_accepted(outv.data(), accepted - 1, gm_cut);
+                if (fol != nullptr && fol_lp != nullptr) {   // rows through last_valid have valid logits (their inputs are the accepted tokens)
+                    std::vector<int32_t> fol_tg((size_t) last_valid + 1, -1);
+                    for (int i = 0; i <= last_valid; ++i) {
                         const int64_t fi = produced_n + i - (merged ? T - 1 : 0);
                         fol_tg[(size_t) i] = merged && i < T - 1 ? window[(size_t) i + 1]
                                            : (fi >= 0 && fi < (int64_t) fol->size()) ? (*fol)[(size_t) fi] : -1;
                     }
                     std::string fe;
-                    if (!ver.window_logprobs(fol_tg.data(), a + 1, p, 248046, fol_lp, fe))
+                    if (!ver.window_logprobs(fol_tg.data(), last_valid + 1, p, 248046, fol_lp, fe))
                         std::fprintf(stderr, "strata serve: STRATA_FOLLOW_LOGPOS: %s\n", fe.c_str());
                 }
-                // A merged window contains prompt rows: every one must still be committed.
-                // Otherwise do not cache accepted rows whose outputs this request cannot emit.
-                if ((stop_bound || hold_on) && !merged)
-                    a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
-                                                           hold_on ? req_hold_n : -1, req_hold_id, outv.data()),
-                                                       outv.data(), [&](int32_t y) {
-                        return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                    }) - 1;
+                const auto commit = decode::plan_commit(last_valid + 1, merged, outv.data(), produced_n, max_new,
+                                                        stop_bound, {hold_on, req_hold_n, req_hold_id}, is_eos);
+                const int a = commit.rows - 1;   // The anchor row is not a draft.
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -27337,15 +27381,7 @@ int main(int argc, char** argv) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
-                bool commit_ok = false;
-                if (batch_direct_slot) {
-                    std::vector<int> d_keep(bs.size(), 0);
-                    d_keep[(size_t) direct_slot] = a + 1;
-                    commit_ok = ver.commit_slot_prefixes(d_keep.data(), err);
-                } else {
-                    commit_ok = srv_round_tree ? ver.commit_tree16(srv_tree_path, a + 1, err) : ver.commit(a + 1, err);
-                }
-                if (!commit_ok) {
+                if (!commit_window(commit.rows, srv_round_tree ? srv_tree_path : nullptr)) {
                     exit_if_gpu_fatal(err);
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
@@ -27440,50 +27476,18 @@ int main(int argc, char** argv) {
                 }
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
-                bool eos = false;
-                int emit_n_gpu = 0;
-                const auto gen_before=produced_n;
-                int32_t emit_toks_gpu[64];
-                for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
-                    if (batch_capture && admit_slot >= 0) {
-                        if (clone_admission) {
-                            capture_copy_row(ver, i, admit_slot, produced_n, p + i, outv[(size_t) i],
-                                             pending_capture.scores);
-                            pending_capture.slot = admit_slot;
-                            pending_capture.ordinal = produced_n;
-                            pending_capture.position = p + i;
-                            pending_capture.token = outv[(size_t) i];
-                            pending_capture.valid = true;
-                        } else {
-                            capture_emitted(ver, i, admit_slot, produced_n, p + i, outv[(size_t) i]);
-                        }
-                    }
-                    emit_token(outv[(size_t) i]);
-                    if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
-                    if (dump_on) dump_ids.push_back(outv[(size_t) i]);
-                    if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i]);
-                    strata::core::progress_beat();
-                    ++produced_n;
-                    if (sfx_on) {
-                        sfx.append(outv[(size_t) i]);
-                        if (emit_n_gpu < 64) emit_toks_gpu[emit_n_gpu++] = outv[(size_t) i];
-                    }
-                    if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
-                    eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
-                }
-#if defined(STRATA_HAVE_DFLASH2)
-                if (srv_gpu_sam_on && emit_n_gpu > 0 && srv_gpu_sam.d_ring != nullptr && srv_gpu_sam_stream != nullptr) {
-                    srv_gpu_sam.ingest_host_dyn(emit_toks_gpu, emit_n_gpu, srv_gpu_sam_stream);
-                }
-#endif
-                if(track_draft) {
-                    const linear::Anchor at{0,1,p,window[0]};
-                    int count=int(produced_n-gen_before);
-                    if(!count)serving_control.cancel(gen_ticket);
-                    else if(!serving_control.commit(gen_ticket,at,outv.data(),count,std::min(a,count),
-                           eos || produced_n>=cap_now(),!(use_mtp && active_mtp().prob()))) {
-                        if(adapt_thr.joinable()) adapt_thr.join();
-                        std::printf("ERR stale serve draft commit\n");return 1;
+                const auto gen_before = produced_n;
+                const bool eos = emit_window(commit);
+                if (track_draft) {
+                    const linear::Anchor at{0, 1, p, window[0]};
+                    const int count = (int) (produced_n - gen_before);
+                    if (!count) {
+                        serving_control.cancel(gen_ticket);
+                    } else if (!serving_control.commit(gen_ticket, at, outv.data(), count, std::min(a, count),
+                                                       eos || produced_n >= cap_now(), !(use_mtp && active_mtp().prob()))) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::printf("ERR stale serve draft commit\n");
+                        return 1;
                     }
                 }
                 std::fflush(stdout);

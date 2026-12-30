@@ -446,6 +446,10 @@ if(STRATA_BUILD_TESTS)
               -P "${_eng}/tests/program/lite_serve_cli.cmake")
   endif()
 
+  add_executable(lite_decode_test tests/program/lite_decode_test.cpp)
+  target_include_directories(lite_decode_test PRIVATE "${_eng}/include")
+  add_test(NAME lite_decode_test COMMAND lite_decode_test)
+
   add_executable(lite_cache_test tests/program/lite_cache_test.cpp)
   target_include_directories(lite_cache_test PRIVATE "${_eng}/include")
   add_test(NAME lite_cache_test COMMAND lite_cache_test)

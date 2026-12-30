@@ -1,18 +1,18 @@
 # Lite 的真实请求路径
 
-当前导读对应 Lite 单卡请求路径。从 [main](../engine/src/program/generate.cpp#L3562) 起读。之前的 [完整分区表](GENERATE_LITE.md) 保留旧版行号，适合与历史版本对照。
+当前导读对应 Lite 单卡请求路径。从 [main](../engine/src/program/generate.cpp#L3563) 起读。之前的 [完整分区表](GENERATE_LITE.md) 保留旧版行号，适合与历史版本对照。
 
 | 阅读顺序 | 对象和位置 | 带着什么问题读 |
 |---|---|---|
-| 1 | [Options](../engine/src/program/generate.cpp#L788) 和 [参数解析](../engine/src/program/generate.cpp#L3725) | 启动选项来自哪里？为什么 --serve 收到 GEN 才有真实提示词？ |
-| 2 | [ModelGeometry](../engine/src/program/generate.cpp#L5315) | 编译时的形状怎样约束 GGUF 和执行器？ |
-| 3 | [FileExpertSource](../engine/src/program/generate.cpp#L7922) → [ExpertCache](../engine/src/program/generate.cpp#L8409) → [Drive](../engine/src/program/generate.cpp#L9615) | 专家在哪里？缓存未命中时由谁获取？ |
-| 4 | [服务作用域](../engine/src/program/generate.cpp#L11787) → [Verifier](../engine/src/program/generate.cpp#L12717) → [win_pool_fn](../engine/src/program/generate.cpp#L12956) | 单卡也用 drive_pool_multi。回调和传给它的对象必须匹配 |
-| 5 | [adapt_tick](../engine/src/program/generate.cpp#L15361) 和 [StdinShared](../engine/src/program/generate.cpp#L15488) | 后台交换和 STOP 怎样跨越计算步骤？ |
-| 6 | [READY](../engine/src/program/generate.cpp#L15929) → [请求循环](../engine/src/program/generate.cpp#L20489) → [GEN](../engine/src/program/generate.cpp#L20957) | 哪些变量由同一进程复用？哪些在下一条请求重建？ |
-| 7 | [sp.run](../engine/src/program/generate.cpp#L24121) → [Prefill::run](../engine/src/prefill/prefill.cpp#L13629) | q 和 r 限定哪段输入？前缀复用和长输入分块为什么会改变执行路径？ |
-| 8 | [Decode 循环](../engine/src/program/generate.cpp#L26507) → [ver.run](../engine/src/program/generate.cpp#L27200) → [Verifier::run](../engine/src/core/verify.cpp#L6666) | 为什么无 MTP 的请求也要调用验证器？ |
-| 9 | [emit_token](../engine/src/program/generate.cpp#L27461) → [DONE](../engine/src/program/generate.cpp#L28092) → [统计](../engine/src/program/generate.cpp#L28490) | 怎样核对输出 ID、结束原因和耗时？ |
+| 1 | [Options](../engine/src/program/generate.cpp#L789) 和 [参数解析](../engine/src/program/generate.cpp#L3726) | 启动选项来自哪里？为什么 --serve 收到 GEN 才有真实提示词？ |
+| 2 | [ModelGeometry](../engine/src/program/generate.cpp#L5316) | 编译时的形状怎样约束 GGUF 和执行器？ |
+| 3 | [FileExpertSource](../engine/src/program/generate.cpp#L7923) → [ExpertCache](../engine/src/program/generate.cpp#L8410) → [Drive](../engine/src/program/generate.cpp#L9616) | 专家在哪里？缓存未命中时由谁获取？ |
+| 4 | [服务作用域](../engine/src/program/generate.cpp#L11788) → [Verifier](../engine/src/program/generate.cpp#L12718) → [win_pool_fn](../engine/src/program/generate.cpp#L12958) | 单卡也用 drive_pool_multi。回调和传给它的对象必须匹配 |
+| 5 | [adapt_tick](../engine/src/program/generate.cpp#L15363) 和 [StdinShared](../engine/src/program/generate.cpp#L15490) | 后台交换和 STOP 怎样跨越计算步骤？ |
+| 6 | [READY](../engine/src/program/generate.cpp#L15931) → [请求循环](../engine/src/program/generate.cpp#L20491) → [GEN](../engine/src/program/generate.cpp#L20959) | 哪些变量由同一进程复用？哪些在下一条请求重建？ |
+| 7 | [sp.run](../engine/src/program/generate.cpp#L24123) → [Prefill::run](../engine/src/prefill/prefill.cpp#L13629) | q 和 r 限定哪段输入？前缀复用和长输入分块为什么会改变执行路径？ |
+| 8 | [Decode 循环](../engine/src/program/generate.cpp#L26582) → [ver.run](../engine/src/program/generate.cpp#L26524) → [Verifier::run](../engine/src/core/verify.cpp#L6666) | 为什么无 MTP 的请求也要调用验证器？ |
+| 9 | [emit_token](../engine/src/program/generate.cpp#L26561) → [DONE](../engine/src/program/generate.cpp#L28096) → [统计](../engine/src/program/generate.cpp#L28494) | 怎样核对输出 ID、结束原因和耗时？ |
 
 ## 单卡执行
 
@@ -23,6 +23,16 @@
 - Prefill 从主卡专家缓存尾部借用空间，在验证窗口运行前归还。
 - 普通解码和投机解码共用一个 Verifier。MTP 读取该验证器的输出，DFlash2 直接读取它保存的中间层数据。专家池的普通回调和窗口不变算术回调都接收同一个 Drive。
 - 异步专家换入按批次复制。复制事件完成后才更新该批次的驻留表。CPU 测试 `lite_cache_test` 检查分批范围和借用槽数。实际复制顺序和输出仍需 GPU 回放验证。
+
+## Decode 窗口
+
+从 [请求循环内的验证调用](../engine/src/program/generate.cpp#L27255) 看一次解码。普通解码的窗口只有一个输入 token。投机解码在它后面加候选，验证器一次给出每一行的预测。两种路径共用 [窗口规则](../engine/include/strata/program/decode_window.hpp)。
+
+1. [组装候选](../engine/src/program/generate.cpp#L27001) 时，遇到语法边界就保留该 token，后面的候选等下一次掩码回复。
+2. [选择有效行](../engine/src/program/generate.cpp#L27336) 时，连续候选必须与前一行的预测相同。树形候选沿匹配的子节点前进，保留原行号供状态提交使用。
+3. [计算提交范围](../engine/src/program/generate.cpp#L27364) 后，[提交状态](../engine/src/program/generate.cpp#L27384)，再[发送输出](../engine/src/program/generate.cpp#L27480)。例如第一行预测命中、第二行预测未命中，就提交两行，输出命中的候选和第二行的预测。首轮合并提示词时只发送最后一行的预测。
+
+[CPU 用例](../engine/tests/program/lite_decode_test.cpp) 覆盖普通窗口、草稿不匹配、线性窗口过期、树形路径、掩码截断、EOS 和思考预算。GPU 端验证和提交仍需要模型回放。
 
 ## 历史工作记录（单卡裁剪前）
 
