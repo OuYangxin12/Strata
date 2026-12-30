@@ -1,24 +1,40 @@
-# Lite 的真实请求路径
+# 沿着一次请求读 Qwen3.8 Lite
 
-当前导读对应 Lite 单卡请求路径。从 [main](../engine/src/program/generate.cpp#L3564) 起读。之前的 [完整分区表](GENERATE_LITE.md) 保留旧版行号，适合与历史版本对照。
+从 [main](../engine/src/program/generate.cpp#L4192) 看进程入口，从 [run_lite_server](../engine/src/program/generate.cpp#L5906) 看启动顺序。只想了解一次文本推理，可以直接跳到 [服务循环](../engine/src/program/generate.cpp#L19813)。以下锚点对应 `f42ca34da`，代码变动后可搜索表中的符号。旧版对照见[首次裁剪地图](GENERATE_LITE.md)。
 
-| 阅读顺序 | 对象和位置 | 带着什么问题读 |
+## 先跟踪一条普通文本请求
+
+假设进程已经输出 `READY`，收到 `GEN 2 11,12,13`。这里用三个示意 token 说明下标，假设没有前缀命中、草稿、批处理、合并窗口或提前停止。这个例子只说明控制流，未运行模型。
+
+| 步骤 | 读哪里 | 此时的数据 |
 |---|---|---|
-| 1 | [Options](../engine/src/program/generate.cpp#L790) 和 [参数解析](../engine/src/program/generate.cpp#L3727) | 启动选项来自哪里？为什么 --serve 收到 GEN 才有真实提示词？ |
-| 2 | [ModelGeometry](../engine/src/program/generate.cpp#L5317) | 编译时的形状怎样约束 GGUF 和执行器？ |
-| 3 | [FileExpertSource](../engine/src/program/generate.cpp#L7924) → [ExpertCache](../engine/src/program/generate.cpp#L8411) → [Drive](../engine/src/program/generate.cpp#L9617) | 专家在哪里？缓存未命中时由谁获取？ |
-| 4 | [服务作用域](../engine/src/program/generate.cpp#L11789) → [Verifier](../engine/src/program/generate.cpp#L12719) → [win_pool_fn](../engine/src/program/generate.cpp#L12960) | 单卡也用 drive_pool_multi。回调和传给它的对象必须匹配 |
-| 5 | [adapt_tick](../engine/src/program/generate.cpp#L15365) 和 [StdinShared](../engine/src/program/generate.cpp#L15492) | 后台交换和 STOP 怎样跨越计算步骤？ |
-| 6 | [READY](../engine/src/program/generate.cpp#L15933) → [请求循环](../engine/src/program/generate.cpp#L20493) → [GEN](../engine/src/program/generate.cpp#L20961) | 哪些变量由同一进程复用？哪些在下一条请求重建？ |
-| 7 | [sp.run](../engine/src/program/generate.cpp#L24125) → [Prefill::run](../engine/src/prefill/prefill.cpp#L13629) | q 和 r 限定哪段输入？前缀复用和长输入分块为什么会改变执行路径？ |
-| 8 | [Decode 循环](../engine/src/program/generate.cpp#L26753) → [ver.run](../engine/src/program/generate.cpp#L26526) → [Verifier::run](../engine/src/core/verify.cpp#L6666) | 为什么无 MTP 的请求也要调用验证器？ |
-| 9 | [emit_token](../engine/src/program/generate.cpp#L26563) → [DONE](../engine/src/program/generate.cpp#L28038) → [统计](../engine/src/program/generate.cpp#L28436) | 怎样核对输出 ID、结束原因和耗时？ |
+| 接收 | [read_command](../engine/src/program/generate.cpp#L19481) → [解析调用](../engine/src/program/generate.cpp#L19864) → [parse_request_options](../engine/include/strata/program/request_options.hpp#L65) | `max_new=2`。遇到第一个没有等号的字段，解析器把 `11,12,13` 留给 token 列表解析。 |
+| 恢复 | [resume](../engine/src/program/generate.cpp#L20241) → [已停放会话](../engine/src/program/generate.cpp#L20333) → [read_from](../engine/src/program/generate.cpp#L21530) | 本例从 0 开始。命中前缀时关注复用的长度，以及是否需要从头重读。 |
+| 读提示词 | [prepare_segment](../engine/src/program/generate.cpp#L23459) → [分段循环](../engine/src/program/generate.cpp#L23489) | 先处理半开区间 `[0,2)`，即 11 和 12。短段可用 [read_windows](../engine/src/program/generate.cpp#L21588)，其他段走 [read_part](../engine/src/program/generate.cpp#L22107)，普通分块最终调用 [sp.run](../engine/src/program/generate.cpp#L22632) 和 [Prefill::run](../engine/src/prefill/prefill.cpp#L13629)。 |
+| 进入解码 | [归还借用的槽位](../engine/src/program/generate.cpp#L23617) → [p 和 x](../engine/src/program/generate.cpp#L23660) | `p=2` 是下一个输入位置，`x=13` 是尚未提交的最后一个提示词 token。 |
+| 验证 | [解码循环](../engine/src/program/generate.cpp#L24893) → [verify_window 调用](../engine/src/program/generate.cpp#L25190) → [实现](../engine/src/program/generate.cpp#L5517) → [Verifier::run](../engine/src/core/verify.cpp#L6666) | 这轮只有一行。验证器读入 13，把下一词预测写到 `outv[0]`。 |
+| 提交并输出 | [计算范围](../engine/src/program/generate.cpp#L25296) → [commit_window](../engine/src/program/generate.cpp#L25317) → [emit_window](../engine/src/program/generate.cpp#L25413) | 提交输入 13 的状态，发出预测 token。随后 [更新 x 和 p](../engine/src/program/generate.cpp#L25617)，下一轮以刚输出的 token 为输入，位置变为 3。 |
+| 收尾 | [publish_done](../engine/src/program/generate.cpp#L26017) → [请求统计](../engine/src/program/generate.cpp#L26399) | 第二个 token 发出后达到预算。服务返回 `DONE` 并继续等待命令。 |
+
+这里最容易混淆的是 **已提交的输入** 和 **刚发出的预测**。例如第一轮输出 21 时，模型已经处理了 11、12、13。21 要等下一轮才作为输入写入模型状态。投机解码把一次推进的行数扩展到多行，仍遵守这个顺序。
+
+## 模型如何进入服务
+
+| 生命周期 | 入口和数据流 |
+|---|---|
+| 进程 | [main](../engine/src/program/generate.cpp#L4192) 先处理构建信息查询，然后设置 CUDA 环境。[parse_lite_options](../engine/src/program/generate.cpp#L3742) 返回退出码或 [Options](../engine/src/program/generate.cpp#L781)。推理要求 `--serve`。 |
+| 模型 | [设备规划](../engine/src/program/generate.cpp#L5564) → [运行策略](../engine/src/program/generate.cpp#L5640) → [GGUF 元数据](../engine/src/program/generate.cpp#L5024) → [RoPE 配置](../engine/src/program/generate.cpp#L5079) → [加载权重](../engine/src/program/generate.cpp#L5214)。策略绑定、嵌入和投影对象由启动函数持有，直到 [serve_loaded_model](../engine/src/program/generate.cpp#L5981) 返回。 |
+| 会话 | [FileExpertSource](../engine/src/program/generate.cpp#L8316) 提供专家数据，[ExpertCache](../engine/src/program/generate.cpp#L8803) 维护 GPU 驻留槽，[Drive](../engine/src/program/generate.cpp#L10009) 连接专家分发与 [Verifier](../engine/src/program/generate.cpp#L13088)。[win_pool_fn](../engine/src/program/generate.cpp#L13329) 中的 multi 指多行输入。 |
+| 请求 | [输入线程共享状态](../engine/src/program/generate.cpp#L15857) → [READY](../engine/src/program/generate.cpp#L16287) → [服务循环](../engine/src/program/generate.cpp#L19813)。[SAVE 和 RESTORE](../engine/src/program/generate.cpp#L19571) 单独处理。每次生成重新建立 [RequestOptions](../engine/include/strata/program/request_options.hpp#L14)。 |
+| 窗口 | [prepare_expert_cache](../engine/src/program/generate.cpp#L24635) 协调待完成拷贝和 [adapt_tick](../engine/src/program/generate.cpp#L15730)。RAM 热点替换分为[异步预取](../engine/src/program/generate.cpp#L5320)和[同步替换](../engine/src/program/generate.cpp#L5390)。[提交实现](../engine/src/program/generate.cpp#L5533) 区分连续输入、树路径和批处理槽。 |
+
+首次阅读可以跳过会话存盘、批处理和草稿分支。排查取消时，从 [STOP 判定](../engine/src/program/generate.cpp#L25252) 看哪些结果在提交前被丢弃。排查批处理时，先看 `admit_batch` 如何保存总预算，再看 `batch_step` 如何推进已接入的槽。
 
 ## 单卡执行
 
 全部层在主 GPU 上执行。省略 `--layer-split` 或传 `--layer-split auto` 都使用这一布局，即使系统能看到多张卡。指定分层位置或传入非空 `--split-device` 会在模型加载前返回 2，包括同卡分段。旧配置中的 `--split-skip-if-fits` 和权重分段裁剪开关不再影响布局。
 
-启动阶段删除分层规划后，入口从 32,494 行减至 30,721 行。请求阶段去掉跨卡传递和奇偶窗口流水线后，入口为 28,729 行。旧配置可以继续传 `--pipeline-windows`，正值会触发提示，执行时保持关闭。独立的辅助卡专家缓存和批处理仍保留。
+Lite 不创建额外的层执行阶段。批处理由 [batch_step](../engine/src/program/generate.cpp#L17984) 推进。对外仍报告 `slot_read=0`，旧客户端传入的 `slot_read` 字段会被忽略。多阶段流水线探针已移除，设置 `STRATA_P4_TRACE` 不再生成空文件。辅助卡专家缓存仍可独立配置。
 
 - Prefill 从主卡专家缓存尾部借用空间，在验证窗口运行前归还。
 - 普通解码和投机解码共用一个 Verifier。MTP 读取该验证器的输出，DFlash2 直接读取它保存的中间层数据。专家池的普通回调和窗口不变算术回调都接收同一个 Drive。
@@ -26,20 +42,20 @@
 
 ## 草稿选择
 
-[解码循环](../engine/src/program/generate.cpp#L26753) 每轮先选候选，再把窗口交给验证器。可以对照 [候选选择规则](../engine/include/strata/program/draft_selection.hpp) 和 [CPU 用例](../engine/tests/program/lite_draft_test.cpp) 阅读。
+[解码循环](../engine/src/program/generate.cpp#L24893) 每轮先选候选，再把窗口交给验证器。可以对照 [候选选择规则](../engine/include/strata/program/draft_selection.hpp) 和 [CPU 用例](../engine/tests/program/lite_draft_test.cpp) 阅读。
 
-1. [延迟生成的 DFlash2 草稿](../engine/src/program/generate.cpp#L26765) 先看后缀能否接替本轮。命中时仍需保存已验证的上下文，未命中时从原位置继续生成。
-2. [窗口宽度](../engine/src/program/generate.cpp#L26819) 由当前生成候选的模型决定。DFlash2 工作时，即使 MTP 已加载作备用，也不使用 MTP 上一轮的链长。
-3. [后缀选择](../engine/src/program/generate.cpp#L26717) 区分确定性和采样。采样时使用请求开始时保存的策略，不用已抽出的首个 token 决定是否切换来源。
-4. [树形候选](../engine/src/program/generate.cpp#L26910) 可以接入历史后缀。接入新节点可能改变旧节点的下标，因此每次都按 token 序列重新定位。选中的前缀若只有一条链且缓冲区足够，就交给连续窗口验证。
+1. [延迟生成的 DFlash2 草稿](../engine/src/program/generate.cpp#L24905) 先看后缀能否接替本轮。命中时仍需保存已验证的上下文，未命中时从原位置继续生成。
+2. [窗口宽度](../engine/src/program/generate.cpp#L24959) 由当前生成候选的模型决定。DFlash2 工作时，即使 MTP 已加载作备用，也不使用 MTP 上一轮的链长。
+3. [后缀选择](../engine/src/program/generate.cpp#L24857) 区分确定性和采样。采样时使用请求开始时保存的策略，不用已抽出的首个 token 决定是否切换来源。
+4. [树形候选](../engine/src/program/generate.cpp#L25050) 可以接入历史后缀。接入新节点可能改变旧节点的下标，因此每次都按 token 序列重新定位。选中的前缀若只有一条链且缓冲区足够，就交给连续窗口验证。
 
 ## Decode 窗口
 
-从 [请求循环内的验证调用](../engine/src/program/generate.cpp#L27197) 看一次解码。普通解码的窗口只有一个输入 token。投机解码在它后面加候选，验证器一次给出每一行的预测。两种路径共用 [窗口规则](../engine/include/strata/program/decode_window.hpp)。
+从 [请求循环内的验证调用](../engine/src/program/generate.cpp#L25190) 看一次解码。普通解码的窗口只有一个输入 token。投机解码在它后面加候选，验证器一次给出每一行的预测。两种路径共用 [窗口规则](../engine/include/strata/program/decode_window.hpp)。
 
-1. [组装候选](../engine/src/program/generate.cpp#L26943) 时，遇到语法边界就保留该 token，后面的候选等下一次掩码回复。
-2. [选择有效行](../engine/src/program/generate.cpp#L27278) 时，连续候选必须与前一行的预测相同。树形候选沿匹配的子节点前进，保留原行号供状态提交使用。
-3. [计算提交范围](../engine/src/program/generate.cpp#L27306) 后，[提交状态](../engine/src/program/generate.cpp#L27326)，再[发送输出](../engine/src/program/generate.cpp#L27422)。例如第一行预测命中、第二行预测未命中，就提交两行，输出命中的候选和第二行的预测。首轮合并提示词时只发送最后一行的预测。
+1. [组装候选](../engine/src/program/generate.cpp#L25083) 时，遇到语法边界就保留该 token，后面的候选等下一次掩码回复。
+2. [选择有效行](../engine/src/program/generate.cpp#L25268) 时，连续候选必须与前一行的预测相同。树形候选沿匹配的子节点前进，保留原行号供状态提交使用。
+3. [计算提交范围](../engine/src/program/generate.cpp#L25296) 后，[提交状态](../engine/src/program/generate.cpp#L25317)，再[发送输出](../engine/src/program/generate.cpp#L25413)。例如第一行预测命中、第二行预测未命中，就提交两行，输出命中的候选和第二行的预测。首轮合并提示词时只发送最后一行的预测。
 
 [CPU 用例](../engine/tests/program/lite_decode_test.cpp) 覆盖普通窗口、草稿不匹配、线性窗口过期、树形路径、掩码截断、EOS 和思考预算。GPU 端验证和提交仍需要模型回放。
 
@@ -57,6 +73,6 @@ $env:STRATA_RESIDENT_PIN='0'
 
 五个请求均完成。取消及重试成功。四条长回答合计 2048 token，Decode 69.80 token/s。这是诊断配置，与默认 ABBA 分开。严格比较返回 1。算术和三个短提示一致，982 token 仓库题的输出下标 31 从 97794 变为 109865。此前 AS 和 BS 匹配。最终结果与另一组原版 AF1 完全匹配，但 AF1 的分块策略不同，不能代替同条件对照。
 
-## 后续裁剪边界
+## 当前验证边界
 
-先在相同构建、相同内存模式下重复仓库题并定位首个分叉。下一处优先审计单卡的设备选择和切层预算。保留错误处理、CPU 专家池、内存守卫、实际计算内核与取消路径。不要按关键词删除 multi 或 slot。跨卡调用清理后再碰并发状态。每批记录提交、测试与回退点。
+[请求参数测试](../engine/tests/program/request_options_test.cpp) 覆盖文本与图片字段、未知键和跨请求隔离。[解码测试](../engine/tests/program/lite_decode_test.cpp) 包含索引槽位的容量边界。CPU 用例和主机编译不能验证 CUDA 内核、模型输出一致性或速度。上面的旧版回放记录只适用于对应版本。当前版本的模型回放应使用[回归入口](../engine/tests/program/qwen38_regression.py)，固定模型、分块和内存模式，再比较 token、取消与重试结果。
