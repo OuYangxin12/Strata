@@ -46,6 +46,7 @@
 #include "strata/core/swarm_mtp.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/decode_window.hpp"
+#include "strata/program/draft_selection.hpp"
 #include "strata/program/adaptive_range.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
@@ -12863,6 +12864,7 @@ int main(int argc, char** argv) {
 #endif
         namespace linear = strata::spec::linear;
         namespace decode = strata::program::decode;
+        namespace draft = strata::program::draft;
         const linear::Binding binding{o.batch >= 2, use_mtp, use_df2, batch_mtp, batch_df2};
         if (linear_on && (!stages.empty() || o.draft_auto || o.lookup_chain > 0 ||
                           o.lookup_max_t > 0 || o.suffix_draft > 0 ||
@@ -26579,6 +26581,175 @@ int main(int argc, char** argv) {
                 return eos;
             };
 
+
+#if defined(STRATA_HAVE_DFLASH2)
+            // A lookup skips drafting but still owes DFlash2 the verified context.
+            // Deferred rows can wrap once in the 2048-row tap ring.
+            auto preserve_df2_context = [&](const float* taps) {
+                if (!solo_df2_defer)
+                    return flush_solo_df2(dfr_pos) && df2.context(taps, dfr_n, dfr_pos, err);
+                if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) return false;
+                const int first = std::min(dfr_n, 2048 - (int) (dfr_pos % 2048));
+                auto copy_rows = [&](int offset, int rows) {
+                    float* dst = df2.defer_rows(dfr_pos + offset, rows, err);
+                    return dst && ver.gather_taps_host(dst, offset, rows, err);
+                };
+                if (!copy_rows(0, first) || (first < dfr_n && !copy_rows(first, dfr_n - first))) return false;
+                solo_dfr_cnt += dfr_n;
+                return true;
+            };
+
+            // When lookup loses, resume the deferred model at the original position and anchor.
+            auto resume_df2 = [&](const float* taps) {
+                if (!flush_solo_df2(dfr_pos)) return false;
+                int32_t tokens[strata::core::Dflash2Drafter::kDrafts];
+                float probabilities[strata::core::Dflash2Drafter::kDrafts];
+                const auto start = Clock::now();
+                if (!df2.draft(taps, dfr_n, dfr_pos, dfr_anchor, tokens, probabilities, err)) return false;
+                tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                srv_have_tree = false;
+                if (srv_ubtree_req && df2.tree16_mode()) {
+                    df2.last_tree16(srv_tree16);
+                    srv_have_tree = srv_tree16.T >= 2;
+                } else if (srv_ubtree_req && df2.tree_mode()) {
+                    strata::spec::TreePlan small{};
+                    df2.last_tree(small);
+                    copy_tree8_to_16(small, srv_tree16);
+                    srv_have_tree = srv_tree16.T >= 2;
+                }
+                run_df2_chain(dfr_pos + dfr_n, tokens, probabilities);
+                return true;
+            };
+
+            // The bigram fallback is tried only when the root suffix proposal failed.
+            auto graft_bigram = [&]() {
+                if (!strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_BIGRAM_GRAFT", false)) return false;
+                const auto& history = sfx.history();
+                srv_bigram.sync(history);
+                if (history.size() < 4) return false;
+                int32_t tokens[8];
+                float first = 0, step = 0;
+                const int n = srv_bigram.propose(history, history[history.size() - 2], history.back(), 6, tokens, first, step);
+                if (n < 1) return false;
+                float probabilities[8] = {first};
+                std::fill_n(probabilities + 1, n - 1, step);
+                return strata::core::r9700_graft_chain_at_node(srv_tree16, 0, tokens, probabilities, n, step);
+            };
+
+            // Attach the root before probing its descendants. A suffix already selected
+            // for this round must reuse its original tokens and match length.
+            auto graft_suffixes = [&](int width, bool from_suffix, int match, bool rtx30) {
+                const int cap = std::min(strata::spec::TreePlan16::kMaxT - 1, S_look - 1);
+                const int sam_cap = std::min(strata::spec::SamBranch::kMaxCont, cap);
+                const bool sam = sfx.sam_mode();
+                bool root = false;
+                if (sam) {
+                    strata::spec::SamProposal proposal{};
+                    root = sfx.propose_sam(sam_cap, proposal) &&
+                           strata::core::r9700_graft_sam_at_node(srv_tree16, 0, proposal,
+                                                                  from_suffix && proposal.match_len >= 8);
+                } else {
+                    const int n = from_suffix ? std::min(cap, width - 1) : sfx.propose(cap, sbuf.data());
+                    if (n >= 2) {
+                        strata::core::r9700_graft_suffix_tree16(srv_tree16, sbuf.data(), n,
+                                                               from_suffix ? match : sfx.last_match(), from_suffix);
+                        root = true;
+                    }
+                }
+                if (root || graft_bigram()) ++tr_sfx_root;
+                if (!strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SPINE_SUFFIX", true) && !(sam && rtx30)) return;
+                tr_sfx_spine += draft::graft_prefixes(srv_tree16, sam, [&](int node, const draft::TreePrefix& path) {
+                    if (sam) {
+                        strata::spec::SamProposal branch{};
+                        return sfx.propose_after_sam(path.tokens, path.size, sam_cap, branch) &&
+                               (branch.match_len >= 4 || (branch.match_len >= 3 && branch.branches[0].count >= 2)) &&
+                               strata::core::r9700_graft_sam_at_node(srv_tree16, node, branch, false);
+                    }
+                    int32_t tokens[32];
+                    const int n = sfx.propose_after(path.tokens, path.size, cap, tokens);
+                    const int length = sfx.last_match();
+                    return n >= 2 && length >= 3 &&
+                           strata::core::r9700_graft_suffix_at_node(srv_tree16, node, tokens, n, length);
+                });
+            };
+
+            // Respect the exact attention limit before adding suffix branches.
+            // Below two rows, keep the linear candidate already selected.
+            auto choose_tree_width = [&](int width, bool from_suffix, int match, bool skipped) {
+                const bool tree16_on = srv_mtp_tree || df2.tree16_mode();
+                const int max_t_tree = tree16_on ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
+                const int room_t = (int) std::min<int64_t>(std::min<int>(max_t_tree, S_mtp), o.max_context - p);
+                const bool ub_all_ctx = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_UB_ALL_CTX", true) ||
+                                        strata::core::rtx30_q4_tree_exact();
+                const int64_t qsa_cap_srv = ub_all_ctx ? 0 : (int64_t) (g.idx_top_k + g.idx_block - 1);
+                const int tree_cap = strata::spec::ubtree_exact_qsa_cap(p, qsa_cap_srv, room_t);
+                if (tree_cap < 2) return 0;
+                const bool rtx30_graft = strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SUFFIX_GRAFT", true);
+                if (!skipped && o.suffix_draft > 0 && tree16_on &&
+                    (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true) || rtx30_graft))
+                    graft_suffixes(width, from_suffix, match, rtx30_graft);
+
+                if (srv_rtx30_ev_on) {
+                    const double saved = skipped ? (df2.sparse_kv_enabled() ? 1.48 : 1.05) : 0.0;
+                    srv_rtx30_ev.set_context(p);
+                    return srv_rtx30_ev.choose_tree16_T(srv_tree16, tree_cap, saved);
+                }
+                if (o.draft_conf_set && o.draft_conf <= 0.0) return std::min(tree_cap, srv_tree16.T);
+                const double saved = skipped ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0;
+                return srv_dink.choose_tree16_T(srv_tree16, tree_cap, saved);
+            };
+#endif
+
+            struct LookupChoice {
+                int width;
+                int match;
+                int padding;
+                bool selected;
+            };
+            // Record the original proposal before padding or graph sizing.
+            auto trace_suffix = [&](int available, int match) {
+                if (!df2_trace) return;
+                tr_k = std::min(available, 16);
+                tr_match = match;
+                std::copy_n(sbuf.begin(), tr_k, tr_s.begin());
+            };
+            // Only deterministic learning rounds can add filler. Negative width signals graph failure.
+            auto choose_suffix = [&](int width, bool model_ready) -> LookupChoice {
+                const int k = sfx_propose_once(S_look - 1);
+                trace_suffix(k, sfx_cached_match);
+                const bool sampled = use_mtp && !req_df2 && !solo_mtp_oom_skip && active_mtp().prob();
+                const bool graft_only = sfx.sam_mode() && srv_ubtree_req && !sampled && model_ready &&
+                    sfx_cached_src == 1 && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true);
+                const auto readiness = sampled ? DraftReady::probabilistic
+                                               : model_ready ? DraftReady::ready : DraftReady::none;
+                const auto offer = draft::offer_suffix(policy, source_policy,
+                    {sbuf.data(), k, sfx_cached_match, sfx_cached_src, sfx.draft_copy_enabled()},
+                    {width, readiness, drafts.data()}, S_mtp, graft_only, dc_learning ? S_look - 1 : 0);
+
+                LookupChoice result{width, sfx_cached_match, 0, false};
+                if (trace_nopick) return result;
+                if (offer.eligible) {
+                    const auto pick = offer.pick;
+                    if (!pick.lookup) return result;
+                    if (pick.t - 1 <= (int) sbuf.size()) {
+                        result = {pick.t, sfx_cached_match, pick.pad, true};
+                        if (pick.pad > 0) {
+                            std::fill_n(sbuf.begin() + k, pick.pad, sbuf[k - 1]);
+                            sfx_cached = false;
+                        }
+                    }
+                } else {
+                    if (k || !dc_learning || !model_ready || sampled) return result;
+                    const int probe = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
+                    if (probe <= 0) return result;
+                    result = {probe, 0, probe - 1, true};
+                    std::fill_n(sbuf.begin(), probe - 1, drafts[0]);
+                    sfx_cached = false;
+                }
+                if (o.lookup_max_t > 0) result.width = graph_fits(result.width, p);
+                return result;
+            };
+
             while (!cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -26591,30 +26762,19 @@ int main(int argc, char** argv) {
                 bool sam_fast_skip_round = false;
                 int dfr_T = 0, dfr_match = 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (df2_deferred) {   // the draft skipped for a long lookup match (or the R9700 SAM fast-skip): the lookup if the policy takes it, else the draft now (same taps and rows)
+                if (df2_deferred) {
                     df2_deferred = false;
-                    if (dfr_sam_fast_skip) {   // R9700 (STRATA_R9700_Q4=1): instant SAM-only Tree32, no draft this round
-                        // the taps this round reads: on a layer split every stage's rows are gathered onto the drafter's
-                        // card, and a bare ver.tap_dev() is one verifier's buffer - null on a stage that holds none of the
-                        // tapped layers, which the drafter could only report as "the taps buffer moved after capture"
-                        const float* tpd = ver.tap_dev();
-                        if (tpd == nullptr) { std::printf("ERR %s%c", err.c_str(), 10); return 1; }
+                    const float* taps = ver.tap_dev();
+                    if (!taps) {
+                        std::printf("ERR missing DFlash2 verifier taps\n");
+                        return 1;
+                    }
+                    if (dfr_sam_fast_skip) {
                         dfr_sam_fast_skip = false;
-                        sfx_cached = false;   // sbuf now holds the SAM branch, not the cached lookup proposal
-                        if (solo_df2_defer) {
-                            if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            const int off0 = (int) (dfr_pos % 2048);
-                            const int n1 = std::min(dfr_n, 2048 - off0);
-                            float* dst1 = df2.defer_rows(dfr_pos, n1, err);
-                            if (dst1 == nullptr || !ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            if (n1 < dfr_n) {
-                                float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
-                                if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            }
-                            solo_dfr_cnt += dfr_n;
-                        } else {
-                            if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            if (!df2.context(tpd, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        sfx_cached = false;
+                        if (!preserve_df2_context(taps)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
                         }
                         if (srv_mtp_2br && use_mtp && !mtp.prefill(ver.final_R_all(), outv.data(), dfr_n, dfr_pos, err, true)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         strata::core::r9700_build_sam_only_tree32(dfr_anchor, dfr_sam_prop, srv_tree16);
@@ -26631,39 +26791,14 @@ int main(int argc, char** argv) {
                         const int kd = sfx_propose_once(S_look - 1);
                         const int md = sfx_cached_match;
                         const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
-                        // the taps this round reads: on a layer split every stage's rows are gathered onto the drafter's
-                        // card, and a bare ver.tap_dev() is one verifier's buffer - null on a stage that holds none of the
-                        // tapped layers, which the drafter could only report as "the taps buffer moved after capture"
-                        const float* tpd = ver.tap_dev();
-                        if (tpd == nullptr) { std::printf("ERR %s%c", err.c_str(), 10); return 1; }
-                        if (kd > 0 && pk.lookup && !trace_nopick) {
-                            dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                            if (solo_df2_defer) {
-                                if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                                const int off0 = (int) (dfr_pos % 2048);
-                                const int n1 = std::min(dfr_n, 2048 - off0);
-                                float* dst1 = df2.defer_rows(dfr_pos, n1, err);
-                                if (dst1 == nullptr || !ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                                if (n1 < dfr_n) {
-                                    float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
-                                    if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                                }
-                                solo_dfr_cnt += dfr_n;
-                            } else {
-                                if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                                if (!df2.context(tpd, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            }
-                        } else {
-                            if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            int32_t dd[strata::core::Dflash2Drafter::kDrafts];
-                            float pp[strata::core::Dflash2Drafter::kDrafts];
-                            const Clock::time_point tb1_d0 = Clock::now();
-                            if (!df2.draft(tpd, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_d0).count();
-                            srv_have_tree = false;
-                            if (srv_ubtree_req && df2.tree16_mode()) { df2.last_tree16(srv_tree16); srv_have_tree = (srv_tree16.T >= 2); }
-                            else if (srv_ubtree_req && df2.tree_mode()) { strata::spec::TreePlan t8{}; df2.last_tree(t8); copy_tree8_to_16(t8, srv_tree16); srv_have_tree = (srv_tree16.T >= 2); }
-                            run_df2_chain(dfr_pos + dfr_n, dd, pp);
+                        dfr_lookup = kd > 0 && pk.lookup && !trace_nopick;
+                        if (!(dfr_lookup ? preserve_df2_context(taps) : resume_df2(taps))) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        if (dfr_lookup) {
+                            dfr_T = pk.t;
+                            dfr_match = md;
                         }
                     }
                 }
@@ -26681,87 +26816,44 @@ int main(int argc, char** argv) {
                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
                 } else {
                     const bool req_draft_on = draft_on && !solo_mtp_oom_skip;
-                    T = req_draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
-                    {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
-                        // and probabilities do not govern DFlash2's candidates, though the MTP may stay loaded beside it
-                        strata::spec::WindowRuleIn wr;
-                        wr.use_mtp = use_mtp && !solo_mtp_oom_skip; wr.draft_on = req_draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
-                        wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
-                        wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
-                        T = strata::spec::choose_window(wr);
-                    }
+                    T = draft::model_width({
+                        .use_mtp = use_mtp && !solo_mtp_oom_skip,
+                        .draft_on = req_draft_on,
+                        .df2_active = req_df2,
+                        .spec_cost = spec_cost,
+                        .first_window = first_window,
+                        .chain_rows = chain_rows,
+                        .cap = S_mtp,
+                        .spec_min_p = req_spec_min_p,
+                        .draft_conf = o.draft_conf,
+                        .dprob = dprob.data(),
+                    }, merge_T);
                     if (o.bw_deep_spec && req_df2 && req_draft_on && !first_window && !srv_have_tree && srv_bw_avail_k > S_mtp - 1) {
                         const int bw_room = (int) std::min<int64_t>({(int64_t) S, (int64_t) strata::spec::BwDeepSpec::kMaxT, o.max_context - p});
                         T = std::max(T, srv_bw_spec.choose_t(dprob.data(), srv_bw_avail_k, srv_bw_b1_n, srv_bw_b2_n, bw_room, srv_bw_draft_ms));
                     }
-                    if (first_window) T = merge_T > 0 ? merge_T : 1;
-                    // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
-                    // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                     if (spans && !first_window && req_draft_on && !srv_mtp_tree && !merged && !dfr_lookup) {
                         // The lookup window may be narrower than the output budget, including after a VRAM retry.
-                        span=serving_control.offer_span(std::min<int64_t>({S_look, cap_now() - produced_n, o.max_context - p}));
-                        if(span.width) {
-                            T=span.width;
-                            std::copy_n(span.ids.begin(),T-1,drafts.begin());
+                        span = serving_control.offer_span(std::min<int64_t>({S_look, cap_now() - produced_n, o.max_context - p}));
+                        if (span.width) {
+                            T = span.width;
+                            std::copy_n(span.ids.begin(), T - 1, drafts.begin());
                         }
                     }
                     if (!spans && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round) {
-                        const int k = sfx_propose_once(S_look - 1);
-                        sfx_match = sfx_cached_match;
-                        if (df2_trace != nullptr) {
-                            tr_k = std::min(k, 16);
-                            tr_match = sfx_match;
-                            for (int i = 0; i < tr_k; ++i) tr_s[(size_t) i] = sbuf[(size_t) i];
+                        const auto lookup = choose_suffix(T, req_draft_on);
+                        if (lookup.width < 0) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
                         }
-                        // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
-                        // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
-                        const bool probabilistic = use_mtp && !req_df2 && !solo_mtp_oom_skip && active_mtp().prob();   // DFlash2's candidates are not draws from the MTP's q
-                        const bool sam_tree_handles_raw = sfx.sam_mode() && srv_ubtree_req && !probabilistic && req_draft_on &&
-                            sfx_cached_src == 1 && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true);
-                        const auto candidate=DraftControl::offer(probabilistic?source_policy:policy,
-                            {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled()},
-                            {probabilistic?S_mtp:T,probabilistic?DraftReady::probabilistic:req_draft_on?DraftReady::ready:DraftReady::none,
-                             drafts.data()},sam_tree_handles_raw?0:k,dc_learning?S_look-1:0);
-                        if (candidate.eligible) {
-                            // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
-                            // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
-                            const auto pk=candidate.pick;
-                            if (pk.lookup && !trace_nopick && pk.t - 1 <= (int) sbuf.size()) {
-                                T = pk.t; from_sfx = true;
-                                if (pk.pad > 0) {
-                                    sfx_pad = pk.pad;
-                                    for (int i = k; i < k + pk.pad; ++i) sbuf[(size_t) i] = sbuf[(size_t) k - 1];
-                                    sfx_cached = false;
-                                }
-                            }
-                            if (pk.lookup && !trace_nopick && o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
-                                const int t = graph_fits(T, p);
-                                if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                                T = t;
-                            }
-                        } else if (k == 0 && dc_learning && req_draft_on && !probabilistic && !trace_nopick) {
-                            // no proposal at all: a learning stretch may still time a lookup-type window size (every row after the first is filler,
-                            // the MTP's own first guess repeated; the verifier rejects them), so that sizes only lookups reach get measured
-                            const int s = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
-                            if (s > 0) {
-                                T = s; from_sfx = true; sfx_pad = s - 1; sfx_match = 0;
-                                for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = drafts[0];
-                                sfx_cached = false;
-                                if (o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
-                                    const int t = graph_fits(T, p);
-                                    if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                                    T = t;
-                                }
-                            }
-                        }
+                        T = lookup.width;
+                        from_sfx = lookup.selected;
+                        sfx_pad = lookup.padding;
+                        sfx_match = lookup.match;
                     }
                 }
-                if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped); sbuf already holds the cached proposal
-                    if (df2_trace != nullptr) {
-                        tr_k = std::min(sfx_cached_k, 16);
-                        tr_match = dfr_match;
-                        for (int i = 0; i < tr_k; ++i) tr_s[(size_t) i] = sbuf[(size_t) i];
-                    }
+                if (dfr_lookup) {   // A deferred lookup was selected before the model ran.
+                    trace_suffix(sfx_cached_k, dfr_match);
                     T = dfr_T; from_sfx = true; sfx_pad = 0; sfx_match = dfr_match;
                     if (o.lookup_max_t > 0) {
                         const int t = graph_fits(T, p);
@@ -26815,161 +26907,11 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (srv_ubtree_req && srv_have_tree && !req_mask && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
                     chain_n == 0 && !win_forced && srv_tree16.tok[0] == x) {
-                    const bool tree16_on = srv_mtp_tree || df2.tree16_mode();
-                    const int max_t_tree = tree16_on ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
-                    const int room_t = (int) std::min<int64_t>(std::min<int>(max_t_tree, S_mtp), o.max_context - p);
-                    // Intra-window QSA block scoring in verify.cpp is 0-ULP exact up to 128K under STRATA_R9700_Q4 / STRATA_RTX30_Q4!
-                    const bool ub_all_ctx = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_UB_ALL_CTX", true) ||
-                                            strata::core::rtx30_q4_tree_exact();
-                    const int64_t qsa_cap_srv = ub_all_ctx ? 0 : (int64_t) (g.idx_top_k + g.idx_block - 1);
-                    const int tree_cap = strata::spec::ubtree_exact_qsa_cap(p, qsa_cap_srv, room_t);
-                    if (tree_cap >= 2) {
-                        // Graft 128K Incremental SAM (or v2 SuffixDrafter) matches onto TreePlan16/32 at zero GPU cost
-                        const bool rtx30_sfx_graft = strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SUFFIX_GRAFT", true);
-                        if (!sam_fast_skip_round && o.suffix_draft > 0 && tree16_on &&
-                            (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true) || rtx30_sfx_graft)) {
-                            const int sfx_cap = std::min(strata::spec::TreePlan16::kMaxT - 1, S_look - 1);
-                            if (sfx.sam_mode()) {
-                                strata::spec::SamProposal root_sam{};
-                                if (sfx.propose_sam(std::min(strata::spec::SamBranch::kMaxCont, sfx_cap), root_sam) &&
-                                    strata::core::r9700_graft_sam_at_node(srv_tree16, 0, root_sam, from_sfx && root_sam.match_len >= 8)) {
-                                    ++tr_sfx_root;
-                                } else if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_BIGRAM_GRAFT", false)) {
-                                    const auto& sh = sfx.history();
-                                    srv_bigram.sync(sh);
-                                    if (sh.size() >= 4) {
-                                        int32_t bi_out[8];
-                                        float p1 = 0.0f, pstep = 0.0f;
-                                        const int kbi = srv_bigram.propose(sh, sh[sh.size() - 2], sh[sh.size() - 1], 6, bi_out, p1, pstep);
-                                        if (kbi >= 1) {
-                                            float bip[8];
-                                            bip[0] = p1;
-                                            for (int i = 1; i < kbi; ++i) bip[i] = pstep;
-                                            if (strata::core::r9700_graft_chain_at_node(srv_tree16, 0, bi_out, bip, kbi, pstep)) ++tr_sfx_root;
-                                        }
-                                    }
-                                }
-                                // Multi-node neural spine & fork O(1) SAM propose_after_sam() across top-8 high-reach prefixes!
-                                if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SPINE_SUFFIX", true) || rtx30_sfx_graft) {
-                                    struct SpineProbe { int32_t toks[16]; int len; };
-                                    SpineProbe probes[8];
-                                    int n_probes = 0;
-                                    for (int u = 1; u < srv_tree16.T && n_probes < 8; ++u) {
-                                        if (srv_tree16.depth[u] < 1 || srv_tree16.depth[u] > 8) continue;
-                                        if (srv_tree16.reach[u] < 0.06f) break;
-                                        SpineProbe& pr = probes[n_probes];
-                                        pr.len = 0;
-                                        int cur_u = u;
-                                        while (cur_u > 0 && pr.len < 16) {
-                                            pr.toks[pr.len++] = srv_tree16.tok[cur_u];
-                                            cur_u = srv_tree16.parent[cur_u];
-                                        }
-                                        for (int i = 0; i < pr.len / 2; ++i) std::swap(pr.toks[i], pr.toks[pr.len - 1 - i]);
-                                        if (pr.len >= 1) ++n_probes;
-                                    }
-                                    int grafted_sp = 0;
-                                    for (int p_i = n_probes - 1; p_i >= 0 && grafted_sp < 4; --p_i) {
-                                        const SpineProbe& pr = probes[p_i];
-                                        int cur_u = 0;
-                                        for (int d = 0; d < pr.len && cur_u >= 0; ++d) {
-                                            int nxt = -1;
-                                            for (int v = cur_u + 1; v < srv_tree16.T; ++v) {
-                                                if (srv_tree16.parent[v] == cur_u && srv_tree16.tok[v] == pr.toks[d]) { nxt = v; break; }
-                                            }
-                                            cur_u = nxt;
-                                        }
-                                        if (cur_u <= 0) continue;
-                                        strata::spec::SamProposal sp_sam{};
-                                        if (sfx.propose_after_sam(pr.toks, pr.len, std::min(strata::spec::SamBranch::kMaxCont, sfx_cap), sp_sam) &&
-                                            (sp_sam.match_len >= 4 || (sp_sam.match_len >= 3 && sp_sam.branches[0].count >= 2)) &&
-                                            strata::core::r9700_graft_sam_at_node(srv_tree16, cur_u, sp_sam, false)) {
-                                            ++tr_sfx_spine;
-                                            ++grafted_sp;
-                                        }
-                                    }
-                                }
-                            } else {
-                                const int ks_g = from_sfx ? std::min(sfx_cap, std::max(0, T - 1)) : sfx.propose(sfx_cap, sbuf.data());
-                                const int ml_g = from_sfx ? sfx_match : sfx.last_match();
-                                if (ks_g >= 2) {
-                                    strata::core::r9700_graft_suffix_tree16(srv_tree16, sbuf.data(), ks_g, ml_g, from_sfx);
-                                    ++tr_sfx_root;
-                                } else if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_BIGRAM_GRAFT", false)) {
-                                    const auto& sh = sfx.history();
-                                    srv_bigram.sync(sh);
-                                    if (sh.size() >= 4) {
-                                        int32_t bi_out[8];
-                                        float p1 = 0.0f, pstep = 0.0f;
-                                        const int kbi = srv_bigram.propose(sh, sh[sh.size() - 2], sh[sh.size() - 1], 6, bi_out, p1, pstep);
-                                        if (kbi >= 1) {
-                                            float bip[8];
-                                            bip[0] = p1;
-                                            for (int i = 1; i < kbi; ++i) bip[i] = pstep;
-                                            if (strata::core::r9700_graft_chain_at_node(srv_tree16, 0, bi_out, bip, kbi, pstep)) ++tr_sfx_root;
-                                        }
-                                    }
-                                }
-                                // Multi-node spine SuffixDrafter::propose_after() across up to 8 high-reach tree nodes (depth 1..8, < 0.008 ms CPU!)
-                                if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SPINE_SUFFIX", true)) {
-                                    struct SpineProbe { int u; int32_t toks[16]; int len; };
-                                    SpineProbe probes[12];
-                                    int n_probes = 0;
-                                    for (int u = 1; u < srv_tree16.T && n_probes < 12; ++u) {
-                                        if (srv_tree16.depth[u] < 1 || srv_tree16.depth[u] > 8) continue;
-                                        if (srv_tree16.reach[u] < 0.06f) break;
-                                        SpineProbe& pr = probes[n_probes];
-                                        pr.u = u;
-                                        pr.len = 0;
-                                        int cur_u = u;
-                                        while (cur_u > 0 && pr.len < 16) {
-                                            pr.toks[pr.len++] = srv_tree16.tok[cur_u];
-                                            cur_u = srv_tree16.parent[cur_u];
-                                        }
-                                        for (int i = 0; i < pr.len / 2; ++i) std::swap(pr.toks[i], pr.toks[pr.len - 1 - i]);
-                                        if (pr.len >= 1) ++n_probes;
-                                    }
-                                    int grafted_sp = 0;
-                                    for (int p_i = n_probes - 1; p_i >= 0 && grafted_sp < 3; --p_i) {
-                                        const SpineProbe& pr = probes[p_i];
-                                        int cur_u = 0;
-                                        for (int d = 0; d < pr.len && cur_u >= 0; ++d) {
-                                            int nxt = -1;
-                                            for (int v = cur_u + 1; v < srv_tree16.T; ++v) {
-                                                if (srv_tree16.parent[v] == cur_u && srv_tree16.tok[v] == pr.toks[d]) { nxt = v; break; }
-                                            }
-                                            cur_u = nxt;
-                                        }
-                                        if (cur_u <= 0) continue;
-                                        int32_t sp_out[32];
-                                        const int ks_sp = sfx.propose_after(pr.toks, pr.len, sfx_cap, sp_out);
-                                        const int ml_sp = sfx.last_match();
-                                        if (ks_sp >= 2 && ml_sp >= 3 &&
-                                            strata::core::r9700_graft_suffix_at_node(srv_tree16, cur_u, sp_out, ks_sp, ml_sp)) {
-                                            ++tr_sfx_spine;
-                                            ++grafted_sp;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        const double tree_draft_saved = sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.05) : 0.0;
-                        if (srv_rtx30_ev_on) srv_rtx30_ev.set_context(p);
-                        int T_tree = (!srv_rtx30_ev_on && o.draft_conf_set && o.draft_conf <= 0.0)
-                            ? std::min(tree_cap, srv_tree16.T)
-                            : (srv_rtx30_ev_on
-                                   ? srv_rtx30_ev.choose_tree16_T(srv_tree16, tree_cap, tree_draft_saved)
-                                   : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0));
-                        if (T_tree >= 2 && (!srv_tree16.is_linear_prefix(T_tree) || T_tree - 1 > (int) drafts.size())) {
-                            T = T_tree;
-                            srv_round_tree = true;
-                        } else if (T_tree >= 2) {
-                            T = T_tree;
-                            for (int i = 1; i < T_tree; ++i) {
-                                drafts[(size_t) (i - 1)] = srv_tree16.tok[i];
-                                dprob[(size_t) (i - 1)] = srv_tree16.reach[i];
-                                if (from_sfx && (size_t) (i - 1) < sbuf.size()) sbuf[(size_t) (i - 1)] = srv_tree16.tok[i];
-                            }
-                        }
+                    const int tree_rows = choose_tree_width(T, from_sfx, sfx_match, sam_fast_skip_round);
+                    if (tree_rows >= 2) {
+                        T = tree_rows;
+                        srv_round_tree = !draft::stage_linear_tree(srv_tree16, T, drafts, dprob,
+                                                                   from_sfx ? &sbuf : nullptr);
                     }
                 }
 #endif
