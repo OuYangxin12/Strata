@@ -254,6 +254,7 @@ static bool g_nv8211_main = false;
 #include <map>
 #include <mutex>
 #include <optional>
+#include <variant>
 #include <new>
 #include <charconv>
 #include <cmath>
@@ -3561,7 +3562,8 @@ static bool g_deterministic = false;
 // tier on); with the tier frozen (--adapt-every 100000 --adapt-swaps 0) those runs were bit-equal.
 static bool g_repeatable = false;
 
-int main(int argc, char** argv) {
+// Establish process-wide I/O and scheduling defaults before handling any command.
+static void initialize_process() {
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -3576,6 +3578,10 @@ int main(int argc, char** argv) {
 #endif
     }
     strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
+}
+
+// Build queries must work even on hosts without a CUDA device.
+static std::optional<int> handle_build_query(int argc, char** argv) {
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
@@ -3612,6 +3618,12 @@ int main(int argc, char** argv) {
             return ok ? 0 : 3;
         }
     }
+    return std::nullopt;
+}
+
+// Configure module loading and visibility before CUDA inspects the devices.
+// The memory planner later reserves headroom for lazy RTX 30 modules.
+static bool configure_cuda_environment(int argc, char** argv) {
     // Opt-in sm_86 PR 2 (STRATA_RTX30_Q4=1 / _EXACT=1, off by default): use CUDA_MODULE_LOADING=LAZY before context
     // creation to reclaim ~259-307 MiB of unused kernel VRAM (+127-151 resident experts on UD-Q4_K_XL).
     const bool rtx30_lazy_mod = strata::core::rtx30_apply_lazy_module_loading();
@@ -3649,6 +3661,11 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
+    return rtx30_lazy_mod;
+}
+
+// Apply repeatability defaults before resolving the command-line overrides.
+static void configure_repeatability(int argc, char** argv) {
     {   // STRATA_REPEATABLE=1: see g_repeatable above.  Nothing here runs without it.
         const char* rv = std::getenv("STRATA_REPEATABLE");
         if (rv != nullptr && rv[0] != '\0' && rv[0] != '0') {
@@ -3704,7 +3721,10 @@ int main(int argc, char** argv) {
                                  "prompt speed and other cards and packs not measured yet\n", share_note.c_str());
         }
     }
-    // Dispatch models with dedicated engines before entering the Flash-Next path.
+}
+
+// Reject known incompatible models and leave unreadable headers to the loader.
+static bool model_family_allowed(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
         strata::ModelFamily family = strata::ModelFamily::Unknown;
@@ -3720,10 +3740,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: this engine build has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF runs in the NVIDIA (CUDA) builds "
                                  "of Strata; the Metal, AMD (HIP), Intel (SYCL) and CPU-only builds do not include it. Use an NVIDIA CUDA engine "
                                  "(a build with -DSTRATA_BUILD_HY4_FLASH=ON), or a model this engine runs.\n");
-            return 2;
+            return false;
         }
-        break;   // the first model flag decides; Flash-Next and anything unknown go on into this engine
+        break;
     }
+    return true;
+}
+
+// Return an exit status for help and malformed commands. Only a valid Lite
+// invocation reaches runtime setup, with explicit RAM flags taking precedence.
+static std::variant<Options, int> parse_lite_options(int argc, char** argv) {
     Options o;
     bool ram_keep_by_flag = false;
     for (int i = 1; i < argc; ++i) {
@@ -4167,54 +4193,27 @@ int main(int argc, char** argv) {
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
     }
-    struct Rdna23UserEnv {
-        bool attn_lanecell = false;
-        bool verify_device_plan = false;
-        bool verify_device_hits = false;
-        bool b6_mmvq_rows = false;
-        bool mtp_hip_prio = false;
-        bool fuse_wait = false;
-        bool fuse_hits = false;
-        bool one_token_commit = false;
-        bool qfuse_hc = false;
-        bool hc_upmix = false;
-        bool pf_hcdown = false;
-        bool rdna2_sgemm = false;
-        bool gr_rdna = false;
-        bool q8_packed = false;
-        bool expdec = false;
-        bool mmq_tier_sort = false;
-        bool pf_batch = false;
-        bool gu_nt512 = false;
-        bool hc_req8 = false;
-        bool gr_fused = false;
-        bool gdn_chunked = false;
-    } rdna23_user_env;
-    {
-        auto has = [](const char* k) { return ::strata::program::RuntimeConfig::value(k) != nullptr; };
-        rdna23_user_env.attn_lanecell = has("STRATA_ATTN_LANECELL");
-        rdna23_user_env.verify_device_plan = has("STRATA_VERIFY_DEVICE_PLAN");
-        rdna23_user_env.verify_device_hits = has("STRATA_VERIFY_DEVICE_HITS");
-        rdna23_user_env.b6_mmvq_rows = has("STRATA_B6_MMVQ_ROWS");
-        rdna23_user_env.mtp_hip_prio = has("STRATA_MTP_HIP_PRIO");
-        rdna23_user_env.fuse_wait = has("STRATA_FUSE_WAIT");
-        rdna23_user_env.fuse_hits = has("STRATA_FUSE_HITS");
-        rdna23_user_env.one_token_commit = has("STRATA_ONE_TOKEN_COMMIT");
-        rdna23_user_env.qfuse_hc = has("STRATA_QFUSE_HC");
-        rdna23_user_env.hc_upmix = has("STRATA_HC_UPMIX");
-        rdna23_user_env.pf_hcdown = has("STRATA_PF_HCDOWN");
-        rdna23_user_env.rdna2_sgemm = has("STRATA_RDNA2_SGEMM");
-        rdna23_user_env.gr_rdna = has("STRATA_GR_RDNA");
-        rdna23_user_env.q8_packed = has("STRATA_Q8_PACKED");
-        rdna23_user_env.expdec = has("STRATA_EXPDEC");
-        rdna23_user_env.mmq_tier_sort = has("STRATA_MMQ_TIER_SORT");
-        rdna23_user_env.pf_batch = has("STRATA_PF_BATCH");
-        rdna23_user_env.gu_nt512 = has("STRATA_GU_NT512");
-        rdna23_user_env.hc_req8 = has("STRATA_HC_REQ8");
-        rdna23_user_env.gr_fused = has("STRATA_GR_FUSED");
-        rdna23_user_env.gdn_chunked = has("STRATA_GDN_CHUNKED");
-    }
-    (void) rdna23_user_env;
+    return o;
+}
+
+// Keep argv for executable-relative profile lookup and the draft cost cache key.
+static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** argv);
+
+int main(int argc, char** argv) {
+    initialize_process();
+    if (auto status = handle_build_query(argc, argv)) return *status;
+
+    const bool rtx30_lazy_mod = configure_cuda_environment(argc, argv);
+    configure_repeatability(argc, argv);
+    if (!model_family_allowed(argc, argv)) return 2;
+
+    auto parsed = parse_lite_options(argc, argv);
+    if (auto* status = std::get_if<int>(&parsed)) return *status;
+    return run_lite_server(std::get<Options>(parsed), rtx30_lazy_mod, argc, argv);
+}
+
+// Defer self-commit until the server knows whether pipelined MTP can run.
+static bool apply_batch_and_draft_defaults(const Options& o) {
     bool self_commit_held_back = false;   // #6160: STRATA_BATCH_SELF_COMMIT left out of the stack for STRATA_PIPED_MTP (decided below)
 #if !defined(_WIN32)
     // Linux CUDA, 2 or more batch slots: the exact parallel-request stack is the engine's own default (QUAL-PAR bit-exact; it was the launcher's
@@ -4240,124 +4239,11 @@ int main(int argc, char** argv) {
     strata::spec::SuffixDrafter::set_v3_default(false);
     strata::spec::SuffixDrafter::set_sam_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM", true) || strata::core::kqp_amd_active() ||
                                                  strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SAM", true));     // 128K Incremental SAM (off unless STRATA_R9700_Q4=1, STRATA_KQP_R9700/STRIX or STRATA_RTX30_Q4=1 fast)
-    const bool user_device_hits_env = (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr);
-    bool auto_device_hits_env = false;
-    (void) auto_device_hits_env;
-    // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
-    // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
-    bool kq_line_pending = false, kq_line_fused = false;
-    const auto cuda_start = strata::cuda_provider::read_startup();
-    if (cuda_start.malformed) {
-        std::fprintf(stderr, "strata: invalid STRATA_EXP_MODE, expected an integer from 0 through 8\n");
-        return 2;
-    }
-    strata::cuda_provider::DeviceProviders cuda_providers;
-    strata::cuda_provider::ExpertDefaults cuda_experts;
-    {   // CUDA sm_86 / sm_60: the switches that are exact AND faster there are on by default (strata/core/nv_defaults.hpp), when every
-        // visible card has that one compute capability; before any engine code reads its switches, the user's own settings are kept
-        int nd = 0;
-        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) {
-            int m0 = 0, n0 = 0;
-            bool same = cudaDeviceGetAttribute(&m0, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&n0, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess;
-            for (int d = 1; same && d < nd; ++d) {
-                int m = 0, n = 0;
-                same = cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                       cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && m == m0 && n == n0;
-            }
-            if (same) {
-                // STRATA_ADAPT_FETCH=2 for a card of 16 GiB or less: only a one-card run uses the switch (it is read once per process), so the engine's main card
-                // (STRATA_PRIMARY_DEVICE, as read below) decides; a card's memory is read without making a context on it
-                uint64_t main_vram = 0;
-                int main_sms = 0;
-                bool main_sm75_tc = false;
-                {
-                    const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
-                    const int pd = pv != nullptr ? std::atoi(pv) : 0;
-                    cudaDeviceProp mp{};
-                    if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) {
-                        main_vram = (uint64_t) mp.totalGlobalMem;
-                        main_sms = mp.multiProcessorCount;
-                        main_sm75_tc = strata::core::sm75_tensor_core_card(mp.name);
-                        // REVIEW-NV M4: #8211's sm_120 additions of the table only where strata/core/nv8211.hpp says (opt-in)
-                        strata::core::nv8211_main_card_flag() =
-                            strata::nv8211_card(false, mp.major, mp.minor, mp.name, mp.multiProcessorCount, (double) mp.totalGlobalMem, mp.integrated != 0) ? 1 : 0;
-                    } else {
-                        (void) cudaGetLastError();
-                        main_sm75_tc = false;
-                        strata::core::nv8211_main_card_flag() = 0;
-                    }
-                }
-#if defined(CUDART_VERSION)
-                cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start,
-                    strata::core::nv_default_env(m0, n0, strata::qwen_defaults_026(), main_vram, CUDART_VERSION, main_sm75_tc, main_sms));
-                strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION, main_sm75_tc, main_sms);
-#else
-                strata::core::apply_nv_defaults(m0, n0, main_vram, 0, main_sm75_tc, main_sms);
-#endif
-                if (!user_device_hits_env) {
-                    const char* dh_after = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-                    auto_device_hits_env = (dh_after != nullptr && std::atoi(dh_after) != 0);
-                }
-                strata::core::apply_spec_adapt_default(m0, n0);
-            } else if (nd > 1) {
-                cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start, {});
-                // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
-                // skipped above (`!same`), and direct strata::sm120_default() gates must also stay off unless the user
-                // explicitly set STRATA_SM120_PERF.
-                bool has_sm120 = false;
-                for (int d = 0; d < nd; ++d) {
-                    int m = 0, n = 0;
-                    if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && m == 12 && n == 0) {
-                        has_sm120 = true;
-                        break;
-                    }
-                }
-                if (has_sm120 && ::strata::program::RuntimeConfig::value("STRATA_SM120_PERF") == nullptr) {
-#if defined(_WIN32)
-                    _putenv_s("STRATA_SM120_PERF", "0");
-#else
-                    setenv("STRATA_SM120_PERF", "0", 0);
-#endif
-                    std::fprintf(stderr, "strata: mixed-arch multi-GPU with sm_120: STRATA_SM120_PERF=0 (set STRATA_SM120_PERF=1 to override)\n");
-                }
-            }
-            // REVIEW-NV M4: ask the #8211 card table (strata/core/nv8211.hpp) for every card now, after the off switches above are set, so no kernel path
-            // reads the device properties for the first time inside a graph capture
-            for (int d = 0; d < nd; ++d) (void) strata::nv8211_device(d);
-            if (!cuda_providers.initialize(nd, same, cuda_start, cuda_experts, CUDART_VERSION)) {
-                std::fprintf(stderr, "strata: CUDA provider configuration unavailable\n");
-                return 2;
-            }
-            {
-                const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
-                const int pd = pv != nullptr ? std::atoi(pv) : 0;
-                g_nv8211_main = strata::nv8211_device(pd > 0 && pd < nd ? pd : 0);
-                strata::spec::SuffixDrafter::set_v2_default(g_nv8211_main);
-                strata::spec::SuffixDrafter::set_v3_default(g_nv8211_main);
-            }
-            {   // round 0212: the K-quant MMQ prompt kernels, on by default for compute capability 8.0+ (STRATA_MMQ_KQ=0 or STRATA_NV_KQ_DEFAULT=0 turns them off); the lowest compute capability decides
-                int lo_m = m0, lo_n = n0;
-                for (int d = 1; d < nd; ++d) {
-                    int m = 0, n = 0;
-                    if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && (m < lo_m || (m == lo_m && n < lo_n))) { lo_m = m; lo_n = n; }
-                }
-                // does Strata's own fused kernel read the K-quant experts on a visible card (the line says so then; strata::core::nv_kq_fused_here)
-                bool kq_fused_here = false;
-                for (int d = 0; d < nd; ++d) {
-                    int m = 0, n = 0, sms = 0;
-                    if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess && cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && strata::core::nv_kq_fused_here(m, n, sms))
-                        kq_fused_here = true;
-                }
-                kq_line_pending = !strata::core::apply_nv_kq_default(lo_m, lo_n, kq_fused_here, false).empty();
-                kq_line_fused = kq_fused_here;
-            }
-        }
-        (void) cudaGetLastError();
-    }
+    return self_commit_held_back;
+}
+
+// Bound automatic prompt chunks using visible VRAM before allocating the cache.
+static void configure_prefill_capacity(Options& o) {
     if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
         // NVIDIA, compute capability 8.0 and up, and 7.0 (Volta, lane 10, one V100: 20K +134%, 32K +111%, see nv_chunk.hpp); Turing and Pascal keep 8192
         // (round 0212, owner 11-03 "after the full test suite passes on it"): a bare `--prefill auto` may reach
@@ -4407,7 +4293,10 @@ int main(int argc, char** argv) {
         }
         (void) cudaGetLastError();
     }
-    strata::core::set_coupled_draft(o.coupled_draft);
+}
+
+// Decide NUMA placement and CPU affinity before any worker threads start.
+static bool configure_host_affinity(const Options& o) {
 #if defined(__linux__)
     {   // THE CARD'S NUMA NODE (strata/kernels/cpu/card_node.hpp): on a machine with two or more memory nodes the process
         // restricts itself to the CPUs of the card's node, here, before the pool, the host thread and the stagers exist
@@ -4516,12 +4405,14 @@ int main(int argc, char** argv) {
         std::string aerr;
         if (!strata::aux_cpus::configure(ac, aerr)) {
             std::fprintf(stderr, "strata generate: STRATA_AUX_CPUS: %s\n", aerr.c_str());
-            return 2;
+            return false;
         }
     }
-    strata::core::set_peer_portable(peer_on(o));   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
-    // Tesla P100: the prompt peer computes on MMQ only, so with --peer-device the GP100 FP16-path default stands aside (gp100_prompt_default.hpp)
-    strata::prefill::peer_device_requested().store(peer_on(o));
+    return true;
+}
+
+// Install the RAM limit before sessions can park or restore cached state.
+static bool configure_memory_guard(const Options& o) {
     {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else STRATA_MEMORY_LIMIT_MIB, else none
         int64_t mib = o.memory_limit_mib;
         if (mib < 0) {
@@ -4531,7 +4422,7 @@ int main(int argc, char** argv) {
                 const auto parsed = std::from_chars(env, env + len, mib);
                 if (parsed.ec != std::errc{} || parsed.ptr != env + len || mib < 0 || mib > INT64_MAX / (1024 * 1024)) {
                     std::fprintf(stderr, "STRATA_MEMORY_LIMIT_MIB needs a nonnegative integer within range (got \"%s\")\n", env);
-                    return 2;
+                    return false;
                 }
             } else mib = 0;
         }
@@ -4557,6 +4448,149 @@ int main(int argc, char** argv) {
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
+    return true;
+}
+
+// Keep the origin of device hits for later MoE planning. Report K-quant
+// defaults only once the loader confirms that the pack uses those experts.
+struct CudaDefaults {
+    bool user_device_hits_env = false;
+    bool auto_device_hits_env = false;
+    bool kq_line_pending = false;
+    bool kq_line_fused = false;
+};
+
+// The server owns the providers because the verifier borrows them until shutdown.
+static std::optional<CudaDefaults> initialize_cuda_providers(strata::cuda_provider::DeviceProviders& cuda_providers) {
+    CudaDefaults defaults;
+    defaults.user_device_hits_env = std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr;
+    const auto cuda_start = strata::cuda_provider::read_startup();
+    if (cuda_start.malformed) {
+        std::fprintf(stderr, "strata: invalid STRATA_EXP_MODE, expected an integer from 0 through 8\n");
+        return std::nullopt;
+    }
+    strata::cuda_provider::ExpertDefaults cuda_experts;
+    {   // CUDA sm_86 / sm_60: the switches that are exact AND faster there are on by default (strata/core/nv_defaults.hpp), when every
+        // visible card has that one compute capability; before any engine code reads its switches, the user's own settings are kept
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) {
+            int m0 = 0, n0 = 0;
+            bool same = cudaDeviceGetAttribute(&m0, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&n0, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess;
+            for (int d = 1; same && d < nd; ++d) {
+                int m = 0, n = 0;
+                same = cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && m == m0 && n == n0;
+            }
+            if (same) {
+                // STRATA_ADAPT_FETCH=2 for a card of 16 GiB or less: only a one-card run uses the switch (it is read once per process), so the engine's main card
+                // (STRATA_PRIMARY_DEVICE, as read below) decides; a card's memory is read without making a context on it
+                uint64_t main_vram = 0;
+                int main_sms = 0;
+                bool main_sm75_tc = false;
+                {
+                    const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
+                    const int pd = pv != nullptr ? std::atoi(pv) : 0;
+                    cudaDeviceProp mp{};
+                    if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) {
+                        main_vram = (uint64_t) mp.totalGlobalMem;
+                        main_sms = mp.multiProcessorCount;
+                        main_sm75_tc = strata::core::sm75_tensor_core_card(mp.name);
+                        // REVIEW-NV M4: #8211's sm_120 additions of the table only where strata/core/nv8211.hpp says (opt-in)
+                        strata::core::nv8211_main_card_flag() =
+                            strata::nv8211_card(false, mp.major, mp.minor, mp.name, mp.multiProcessorCount, (double) mp.totalGlobalMem, mp.integrated != 0) ? 1 : 0;
+                    } else {
+                        (void) cudaGetLastError();
+                        main_sm75_tc = false;
+                        strata::core::nv8211_main_card_flag() = 0;
+                    }
+                }
+#if defined(CUDART_VERSION)
+                cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start,
+                    strata::core::nv_default_env(m0, n0, strata::qwen_defaults_026(), main_vram, CUDART_VERSION, main_sm75_tc, main_sms));
+                strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION, main_sm75_tc, main_sms);
+#else
+                strata::core::apply_nv_defaults(m0, n0, main_vram, 0, main_sm75_tc, main_sms);
+#endif
+                if (!defaults.user_device_hits_env) {
+                    const char* dh_after = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+                    defaults.auto_device_hits_env = (dh_after != nullptr && std::atoi(dh_after) != 0);
+                }
+                strata::core::apply_spec_adapt_default(m0, n0);
+            } else if (nd > 1) {
+                cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start, {});
+                // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
+                // skipped above (`!same`), and direct strata::sm120_default() gates must also stay off unless the user
+                // explicitly set STRATA_SM120_PERF.
+                bool has_sm120 = false;
+                for (int d = 0; d < nd; ++d) {
+                    int m = 0, n = 0;
+                    if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && m == 12 && n == 0) {
+                        has_sm120 = true;
+                        break;
+                    }
+                }
+                if (has_sm120 && ::strata::program::RuntimeConfig::value("STRATA_SM120_PERF") == nullptr) {
+#if defined(_WIN32)
+                    _putenv_s("STRATA_SM120_PERF", "0");
+#else
+                    setenv("STRATA_SM120_PERF", "0", 0);
+#endif
+                    std::fprintf(stderr, "strata: mixed-arch multi-GPU with sm_120: STRATA_SM120_PERF=0 (set STRATA_SM120_PERF=1 to override)\n");
+                }
+            }
+            // REVIEW-NV M4: ask the #8211 card table (strata/core/nv8211.hpp) for every card now, after the off switches above are set, so no kernel path
+            // reads the device properties for the first time inside a graph capture
+            for (int d = 0; d < nd; ++d) (void) strata::nv8211_device(d);
+            if (!cuda_providers.initialize(nd, same, cuda_start, cuda_experts, CUDART_VERSION)) {
+                std::fprintf(stderr, "strata: CUDA provider configuration unavailable\n");
+                return std::nullopt;
+            }
+            {
+                const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
+                const int pd = pv != nullptr ? std::atoi(pv) : 0;
+                g_nv8211_main = strata::nv8211_device(pd > 0 && pd < nd ? pd : 0);
+                strata::spec::SuffixDrafter::set_v2_default(g_nv8211_main);
+                strata::spec::SuffixDrafter::set_v3_default(g_nv8211_main);
+            }
+            {   // round 0212: the K-quant MMQ prompt kernels, on by default for compute capability 8.0+ (STRATA_MMQ_KQ=0 or STRATA_NV_KQ_DEFAULT=0 turns them off); the lowest compute capability decides
+                int lo_m = m0, lo_n = n0;
+                for (int d = 1; d < nd; ++d) {
+                    int m = 0, n = 0;
+                    if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && (m < lo_m || (m == lo_m && n < lo_n))) { lo_m = m; lo_n = n; }
+                }
+                // does Strata's own fused kernel read the K-quant experts on a visible card (the line says so then; strata::core::nv_kq_fused_here)
+                bool kq_fused_here = false;
+                for (int d = 0; d < nd; ++d) {
+                    int m = 0, n = 0, sms = 0;
+                    if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess && cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && strata::core::nv_kq_fused_here(m, n, sms))
+                        kq_fused_here = true;
+                }
+                defaults.kq_line_pending = !strata::core::apply_nv_kq_default(lo_m, lo_n, kq_fused_here, false).empty();
+                defaults.kq_line_fused = kq_fused_here;
+            }
+        }
+        (void) cudaGetLastError();
+    }
+    return defaults;
+}
+
+static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** argv) {
+    const bool self_commit_held_back = apply_batch_and_draft_defaults(o);
+    strata::cuda_provider::DeviceProviders cuda_providers;
+    const auto defaults = initialize_cuda_providers(cuda_providers);
+    if (!defaults) return 2;
+
+    configure_prefill_capacity(o);
+    strata::core::set_coupled_draft(o.coupled_draft);
+    if (!configure_host_affinity(o)) return 2;
+    strata::core::set_peer_portable(peer_on(o));   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    // Tesla P100: the prompt peer computes on MMQ only, so with --peer-device the GP100 FP16-path default stands aside (gp100_prompt_default.hpp)
+    strata::prefill::peer_device_requested().store(peer_on(o));
+    if (!configure_memory_guard(o)) return 2;
     // STRATA_PRIMARY_DEVICE: which VISIBLE device the engine's own session runs on.  The Windows HIP runtime
     // enumerates the cards in a fixed order no HIP_VISIBLE_DEVICES list can change (it only filters), so with a
     // slower card first a run could only put the model on it (RX 6600 before RX 6800).  0 (unset) is upstream's
@@ -5038,12 +5072,12 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        if (kq_line_pending && lay.native) {
+        if (defaults->kq_line_pending && lay.native) {
             std::vector<std::pair<int, int>> kq_types;
             kq_types.reserve(lay.fmt.size());
             for (const auto& f : lay.fmt) kq_types.emplace_back(f.gu_type, f.d_type);
             if (strata::core::nv_kq_line_wanted(kq_types))
-                std::fprintf(stderr, "%s\n", strata::core::nv_kq_default_line(kq_line_fused, kMmqBuilt).c_str());
+                std::fprintf(stderr, "%s\n", strata::core::nv_kq_default_line(defaults->kq_line_fused, kMmqBuilt).c_str());
         }
         // APR (prism.hadamard) packs: every expert path rotates its activations (CPU pool: native_quant_act / _h;
         // GPU verify, remote GPUs, prompt FP16 path: hadamard_rows).  Validated end to end on CUDA (sm_86, sm_89 with
@@ -5262,7 +5296,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
         const char* dh_env = ::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS");
-        if (user_device_hits_env && dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack &&
+        if (defaults->user_device_hits_env && dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack &&
             o.batch <= 0 && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
@@ -14362,9 +14396,9 @@ int main(int argc, char** argv) {
         moe_in.explicit_pcie_frac = o.pcie_frac;
         moe_in.deterministic      = g_deterministic;
         moe_in.pcie_capable       = srcp != nullptr && (g.n_layers <= 0 || srcp->pcie_layer(0));
-        moe_in.user_device_hits   = user_device_hits_env && (::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
+        moe_in.user_device_hits   = defaults->user_device_hits_env && (::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
                                     std::atoi(::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS")) != 0);
-        moe_in.auto_device_hits   = auto_device_hits_env;
+        moe_in.auto_device_hits   = defaults->auto_device_hits_env;
         moe_in.pcie_frac_old      = pfd_old_serve;
         moe_in.k_rule_on          = k_rule_serve;
         moe_in.fallback_pcie_frac = o.pcie_frac;
