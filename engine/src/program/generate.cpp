@@ -5305,6 +5305,86 @@ static void configure_layer_kernels(const Options& o) {
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
 }
 
+// Busy status covers a whole request, including failed commands and early exits.
+struct RequestBusyScope {
+    RequestBusyScope() {
+        strata::core::progress().allow_until_ms.store(0);
+        strata::core::progress().busy.store(true);
+        strata::core::progress_at("request");
+    }
+    ~RequestBusyScope() {
+        strata::core::progress().busy.store(false);
+        strata::core::progress().allow_until_ms.store(0);
+        strata::core::progress_at("idle");
+        g_gpu_pause_idle.idle(gpu_pause_now());   // the gap to the next request starts here, whichever way this one ended
+    }
+};
+
+// Sample process and device diagnostics before touching the incoming session.
+static void report_request_resources(const Options& o) {
+    {   // AMD on Linux: the driver's GPU pause counter, once per request; a pause since the engine went idle gets its own line
+        const int64_t pause_begin = gpu_pause_now();
+        const std::string gap_line = g_gpu_pause_idle.begin(pause_begin);
+        if (!gap_line.empty()) std::fprintf(stderr, "%s\n", gap_line.c_str());
+        g_req_gpu_pause_ms.store(pause_begin);
+    }
+    {   // #2065: said, never changed - the free VRAM now (the verify windows' captures and the batch layouts
+        // eat into what startup reported), once per 128 MiB lower it gets
+        size_t vf_b = 0, vt_b = 0;
+        if (cudaMemGetInfo(&vf_b, &vt_b) == cudaSuccess) {
+            // the same figure as the start-up line's: the smaller of the runtime's and the card's own (strata/core/device.hpp)
+            const int64_t vf = (int64_t) (std::min(vf_b, strata::core::device_free_bytes()) >> 20);
+            g_req_vram_free_mib.store(vf);
+            static int64_t low_said_at = INT64_MAX;
+            static bool uma_said = false;
+            if (vf < kVramSafeMib && g_uma_pinned_complement.load()) {
+                // Round 0216: a note, once, no reserve advice (see g_uma_pinned_complement)
+                if (!uma_said) {
+                    uma_said = true;
+                    std::fprintf(stderr, "strata serve: Only %lld MiB of graphics memory reported free at the start of this request. "
+                                         "On this PC the figure reads low because the graphics chip shares the system memory. "
+                                         "If decode drops to a few tok/s, lower --max-context.\n", (long long) vf);
+                }
+            } else
+            if (strata::core::vram_request_note_due(vf, g_startup_vram_free_mib.load(), kVramSafeMib) && vf + 128 <= low_said_at) {
+                // item 17 (0.1.63): said when the free memory fell since the start-up line or is under 512 MiB, not at every first
+                // request of a card the cache has filled on purpose
+                low_said_at = vf;
+                std::fprintf(stderr, "strata serve: %lld MiB of the card's memory are free at the start of this request. "
+                                     "The model and its cache use most of the card on purpose, and the display and other "
+                                     "programs use some. Below %lld MiB %s can move GPU memory to system RAM, and decode can "
+                                     "then fall to a few tokens a second. If decode speed is normal, nothing needs to be "
+                                     "done. If it drops: add --vram-reserve-mib %lld to the config's args, or lower "
+                                     "--max-context.\n", (long long) vf, (long long) kVramSafeMib,
+#ifdef _WIN32
+                             "Windows",
+#else
+                             "the driver",
+#endif
+                             (long long) strata::core::vram_request_reserve_mib(o.vram_reserve_mib, vf, kVramSafeMib));
+            }
+        }
+    }
+}
+
+// Seed at the first sampling step so parsing a request never consumes an RNG seed.
+static strata::kernels::SamplerParams request_sampling(const strata::program::RequestOptions& request) {
+    strata::kernels::SamplerParams s;
+    s.greedy = request.temperature <= 0.0f;
+    s.temperature = request.temperature;
+    s.top_p = request.top_p;
+    s.top_k = request.top_k;
+    s.seed = request.seed ? request.seed
+                      : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+    s.min_p = std::clamp(request.min_p, 0.0f, 1.0f);
+    s.penalty_last_n = std::max(request.penalty_last_n, 0);
+    s.penalty_repeat = request.penalty_repeat;
+    s.penalty_freq = request.penalty_freq;
+    s.penalty_present = request.penalty_present;
+    s.counter = 0;
+    return s;
+}
+
 static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** argv) {
     const bool self_commit_held_back = apply_batch_and_draft_defaults(o);
     strata::cuda_provider::DeviceProviders cuda_providers;
@@ -19141,27 +19221,13 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                          (int) strata::kernels::kVerifyMaxT);
             return 1;
         }
-        for (;;) {
-            strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
-            // Between requests (nothing in flight): the park pools' upkeep, which the park and the prompt read leave alone
-            if (!batch_on() && !strata::core::progress().busy.load()) {
-                pool_topup();
-                segpool_kick();
-            }
-            if (batch_on()) {
-                if (!try_next_line(line)) {
-                    if (!batch_step()) return 1;
-                    continue;
-                }
-            } else if (!next_line(line)) {
-                break;
-            }
-            // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
-            // request's prompt and first token as a GEN 1, then continues it in that slot
+
+        // Control commands leave the current session intact and need no prompt.
+        auto handle_control = [&](const std::string& line) {
             if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
-                continue;
+                return true;
             }
             if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
                 CoReq cr;
@@ -19176,10 +19242,10 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     q = e2;
                 }
                 if (cr.slot >= 0 && cr.slot < (int) bs.size() && cr.ids.size() >= 3) co_pending.push_back(std::move(cr));
-                continue;
+                return true;
             }
             if (line.rfind("BYIELD", 0) == 0) {   // for a prompt read that has ended meanwhile
-                continue;
+                return true;
             }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
@@ -19187,8 +19253,353 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 else vram_command(line, verr);
                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
                 std::fflush(stdout);
-                continue;
+                return true;
             }
+            return false;
+        };
+
+        // While slots are active, advance one window whenever the input queue
+        // is empty. Otherwise block on stdin until a command or EOF arrives.
+        enum class Input { Command, Eof, Failed };
+        auto read_command = [&](std::string& line) {
+            for (;;) {
+                strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
+                // Between requests (nothing in flight): the park pools' upkeep, which the park and the prompt read leave alone
+                if (!batch_on() && !strata::core::progress().busy.load()) {
+                    pool_topup();
+                    segpool_kick();
+                }
+                if (batch_on()) {
+                    if (!try_next_line(line)) {
+                        if (!batch_step()) return Input::Failed;
+                        continue;
+                    }
+                } else if (!next_line(line)) {
+                    return Input::Eof;
+                }
+                if (!handle_control(line)) return Input::Command;
+            }
+        };
+
+        // A batch admission generates one token here. Its slot owns the rest
+        // of the budget and consumes any pending co-read requests.
+        auto admit_batch = [&](const std::string& line, bool image) -> const char* {
+            char* e1 = nullptr;
+            const long b = std::strtol(line.c_str() + (image ? 6 : 5), &e1, 10);
+            char* e2 = nullptr;
+            const long long mn = std::strtoll(e1, &e2, 10);
+            if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+                std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
+                std::fflush(stdout);
+                return nullptr;
+            }
+            admit_slot = (int) b;
+            bs[(size_t) b].co_pending = false; // this BGEN consumes the protected co-read, if any
+            admit_max_new = mn;
+            co_set = std::move(co_pending);
+            co_pending.clear();
+            return e2;
+        };
+
+        // Emit final cache statistics only on an explicit QUIT.
+        auto report_shutdown = [&] {
+            if (ss.shared_kv && ss.shared_kv->arena) {
+                const auto st_info = ss.shared_kv->arena->stats();
+                std::fprintf(stderr, "strata serve: shared KV pool stats: peak_pages=%lld/%lld (%.1f%%), used=%lld, allocs=%llu, frees=%llu, cow_copies=%llu, prefix_shares=%llu (%llu pages shared), evicts=%llu (%llu pages)\n",
+                             (long long) st_info.peak_used_pages, (long long) st_info.total_pages,
+                             st_info.total_pages > 0 ? 100.0 * (double) st_info.peak_used_pages / (double) st_info.total_pages : 0.0,
+                             (long long) st_info.used_pages,
+                             (unsigned long long) st_info.alloc_ops, (unsigned long long) st_info.free_ops,
+                             (unsigned long long) st_info.cow_page_copies,
+                             (unsigned long long) st_info.prefix_share_calls,
+                             (unsigned long long) st_info.prefix_shared_pages,
+                             (unsigned long long) st_info.evict_ops,
+                             (unsigned long long) st_info.evicted_pages);
+            }
+            if (auto* mb = mtp_shared_binding()) {
+                const auto st_info = mb->arena->stats();
+                std::fprintf(stderr, "strata serve: MTP shared KV pool stats: peak_pages=%lld/%lld (%.1f%%), used=%lld, allocs=%llu, frees=%llu, cow_copies=%llu, prefix_shares=%llu (%llu pages shared), evicts=%llu (%llu pages)\n",
+                             (long long) st_info.peak_used_pages, (long long) st_info.total_pages,
+                             st_info.total_pages > 0 ? 100.0 * (double) st_info.peak_used_pages / (double) st_info.total_pages : 0.0,
+                             (long long) st_info.used_pages,
+                             (unsigned long long) st_info.alloc_ops, (unsigned long long) st_info.free_ops,
+                             (unsigned long long) st_info.cow_page_copies,
+                             (unsigned long long) st_info.prefix_share_calls,
+                             (unsigned long long) st_info.prefix_shared_pages,
+                             (unsigned long long) st_info.evict_ops,
+                             (unsigned long long) st_info.evicted_pages);
+            }
+            if (slot_kv_elastic && kvg.slot_borrow) {
+                std::fprintf(stderr, "strata serve: STRATA_SLOT_KV_ELASTIC stats: grows=%lld, trims=%lld, evicted=%lld, refilled=%lld, fresh_chunks=%lld\n",
+                             (long long) kvg.grows, (long long) kvg.trims, (long long) kvg.evicted,
+                             (long long) kvg.refilled, (long long) kvg.fresh);
+            }
+        };
+
+        // A queued GEN owns a STOP that arrived after it. Inspect and clear
+        // both cancellation flags under the same lock as the stdin reader.
+        auto clear_stale_stop = [&](const std::string& line) {
+            std::lock_guard<std::mutex> lk(in_mu);
+            bool gen_waits = false;
+            for (const std::string& q : in_lines)
+                if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
+            if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
+                stop_req.store(false);
+                g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+            }
+        };
+
+        // A refusal leaves the command loop usable. Return false only when a
+        // commit failed or a partial restore has invalidated the device state.
+        auto handle_session_file = [&](bool save, const std::string& path) -> bool {
+            const auto t0 = Clock::now();
+            auto ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
+            auto refuse = [&](const std::string& why, strata::core::SessionError kind = strata::core::SessionError::invalid,
+                              bool published = false) {
+                std::fprintf(stderr, "strata serve: session %s %s: %s\n", save ? "save" : "restore", path.c_str(),
+                             why.c_str());
+                std::string one = why;   // one protocol line
+                for (char& c : one) if (c == '\n' || c == '\r') c = ' ';
+                std::printf("SERR %s %d %s\n", strata::core::session_error_name(kind), published ? 1 : 0, one.c_str());
+                std::fflush(stdout);
+                err.clear();
+            };
+            auto moving = [&](uint64_t done, uint64_t total) {
+                strata::core::progress_at(save ? "writing a session file, MiB" : "reading a session file, MiB",
+                                          (int64_t) (done >> 20));
+                strata::core::progress_allow(0);   // a block moved: the ordinary watchdog limit again, and a beat
+                std::printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
+                std::fflush(stdout);
+            };
+            // a step that blocks in one call: its explicit allowance, on both sides, announced before it starts
+            auto blocking = [&](const char* phase, uint64_t bytes) {
+                const int64_t s = strata::core::session_phase_limit_s(bytes);
+                strata::core::progress_at(phase);
+                strata::core::progress_allow(s);
+                std::printf("SWAIT %s %lld\n", phase, (long long) s);
+                std::fflush(stdout);
+            };
+            strata::core::progress_at(save ? "saving a session" : "restoring a session");
+            // the background copy of the last turn checkpoint (STRATA_CKPT_ASYNC) lands before anything below copies, frees
+            // or writes the checkpoints (a join inside the session file writer would match only the copy of a checkpoint)
+            strata::core::conversation_checkpoint_join(nullptr);
+            strata::core::conversation_park_join();   // (STRATA_PARK_ASYNC: the last park's K/V)
+            if (path.empty()) { refuse("missing path"); return true; }
+            if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); return true; }
+            if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); return true; }
+            const auto* session_draft = use_mtp ? &mtp.kv_state() : nullptr;
+            if (!ver.wait_commit(err)) {
+                std::printf("ERR %s\n", err.c_str());
+                return false;
+            }
+            strata::core::SessionFileIdentity id;
+            try {
+                if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
+                    refuse(err, strata::core::SessionError::io);
+                    return true;
+                }
+            } catch (const std::bad_alloc&) {
+                refuse("session identity: out of memory", strata::core::SessionError::memory);
+                return true;
+            } catch (const std::exception& e) {
+                refuse(std::string("session identity: ") + e.what(), strata::core::SessionError::io);
+                return true;
+            }
+            if (save) {
+                if (!live_ok || live.empty()) { refuse("no complete session to save"); return true; }
+                size_t bytes = 0, kept = 0;
+                double capture_ms = 0;
+                try {
+                    // RAM PREFLIGHT for the save (not a reservation), BEFORE anything is copied: the deepest
+                    // checkpoint is chosen by reference, and the copies it will take (the list below and the one
+                    // in `meta`), the copied live running state with its tokens and images, the K/V source
+                    // directory and the 16 MiB write buffer are asked for above the parking floor.  Only the
+                    // deepest checkpoint goes to disk (the next turn's resume point); the K/V is streamed from
+                    // the authoritative pools straight into the file, without a full host capture.
+                    strata::core::SessionSaveLive sl;
+                    {
+                        strata::core::ConversationStateSizes z;
+                        std::string why;
+                        uint64_t state = UINT64_MAX;   // unknown sizes: the preflight refuses rather than guesses
+                        if (strata::core::conversation_session_sizes(g, ss, z, why)) {
+                            const uint64_t q = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0);
+                            const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
+                            if (q == 0 || per <= (UINT64_MAX - z.gdn - z.ple) / q) state = z.gdn + z.ple + q * per;
+                        }
+                        sl.state_bytes = state;
+                        sl.tokens = live.size();
+                        sl.images = live_imgs.size();
+                        sl.kv_layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) + (session_draft ? 1 : 0);
+                    }
+                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                    pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session save)
+                    if (o.session_save_reclaim) {
+                        const auto freed = strata::core::session_save_reclaim(
+                            checks, conversations, sl, floor, strata::core::available_host_bytes);
+                        if (freed.bytes || freed.checkpoints || freed.parked) {
+                            // A removed tail must not mark a later checkpoint at this length as a tail.
+                            if (tail_ckpt_len >= 0 && std::none_of(checks.begin(), checks.end(), [&](const auto& c) {
+                                    return int64_t(c.ids.size()) == tail_ckpt_len;
+                                })) tail_ckpt_len = -1;
+                            std::fprintf(stderr, "strata serve: save reclaimed %zu checkpoints, %zu parked, "
+                                                 "%zu host bytes; checking RAM again\n",
+                                         freed.checkpoints, freed.parked, freed.bytes);
+                        }
+                    }
+                    auto admit = [&](uint64_t need, std::string& why) {
+                        const auto mem = strata::core::sample_host_memory();
+                        const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                        if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                        why = "not enough RAM to save the session (" +
+                              (need == UINT64_MAX ? std::string("unknown") : std::to_string(need >> 20)) +
+                              " MiB plus a floor of " + std::to_string((long long) o.conversation_cache_min_free_mib) +
+                              " MiB needed, " + ram_note(mem) + ")";
+                        return false;
+                    };
+                    std::vector<ConvCheckpoint> disk_checks;
+                    std::string why;
+                    if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why)) {
+                        refuse(why, strata::core::SessionError::memory);
+                        return true;
+                    }
+                    kept = disk_checks.size();
+                    const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
+                    strata::core::SavedConversation meta;
+                    std::vector<strata::core::SessionKvSource> sources;
+                    // the live running state comes off the device in one synchronous copy
+                    blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
+                    if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, session_draft,
+                                                                     err)) {
+                        refuse(err, strata::core::SessionError::io);
+                        return true;
+                    }
+                    capture_ms = ms();
+                    strata::core::SessionWriteOptions wo;
+                    wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
+                    wo.progress = moving;
+                    wo.phase = blocking;
+                    strata::core::SessionStatus st;
+                    if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
+                        refuse(err, st.error, st.published);
+                        return true;
+                    }
+                    if (st.dir_flush_unsupported)
+                        std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
+                                             "folder, so the new name is not flushed\n", path.c_str());
+                } catch (const std::bad_alloc&) {
+                    refuse("not enough RAM to save the session", strata::core::SessionError::memory);
+                    return true;
+                }
+                std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
+                             "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
+                             path.c_str(), ms(), capture_ms);
+                std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
+            } else {
+                strata::core::SavedConversation image;
+                size_t bytes = 0;
+                try {
+                    // bounds this session can ever restore (geometry, layer range, tokens, checkpoints, every
+                    // state and K/V part), checked as the file is parsed and before each array is allocated; the
+                    // file size follows from them.  The RAM the parse needs at its peak is asked first.
+                    strata::core::SessionReadLimits limits;
+                    limits.progress = moving;
+                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                    pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session load)
+                    limits.admit = [floor, &o](uint64_t need, std::string& why) {
+                        const auto mem = strata::core::sample_host_memory();
+                        const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                        if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                        why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                              std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
+                              ram_note(mem) + ")";
+                        return false;
+                    };
+                    if (!strata::core::conversation_session_read_limits(
+                            limits, ss, g, session_draft, (uint64_t) o.max_context,
+                            (uint64_t) std::max(o.prompt_cache, 1), err)) {
+                        refuse(err, strata::core::SessionError::io);
+                        return true;
+                    }
+                    strata::core::SessionStatus st;
+                    if (!strata::core::session_file_read(path, id, image, bytes, err, limits, &st)) {
+                        refuse(err, st.error);
+                        return true;
+                    }
+                } catch (const std::bad_alloc&) {
+                    refuse("not enough RAM to read the session", strata::core::SessionError::memory);
+                    return true;
+                }
+                const double read_ms = ms();
+                // the whole image against this engine, still without any device write
+                blocking("validate", bytes);
+                if (!strata::core::conversation_snapshot_validate(image, ss, g, session_draft, err)) {
+                    refuse(err);
+                    return true;
+                }
+                // the elastic K/V (--kv-grow) or lazy host copy maps only the cells it has grown to: make room for the file's cells
+                if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
+                    refuse(kvg.on ? "the K/V cannot grow to the saved conversation: no VRAM is left"
+                                  : "the K/V cannot grow to the saved conversation: no pinned RAM is left",
+                           strata::core::SessionError::memory);
+                    return true;
+                }
+                conversations.take_reuse();   // retained K/V described the outgoing session
+                live_ok = false;
+                if (any_shared_kv() && !image.live.ids.empty()) {
+                    truncate_main_shared_kv(0, nullptr);
+                    const int64_t ps = shared_kv_page_size();
+                    const int64_t need_p = ((int64_t) image.live.ids.size() + ps - 1) / ps;
+                    if (!evict_idle_shared_kv(need_p, -1, -1, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
+                        release_main_shared_kv();
+                        refuse(shared_kv_format_oom(need_p), strata::core::SessionError::memory);
+                        return true;
+                    }
+                }
+                // host -> device in synchronous copies of the whole state: one bounded allowance
+                blocking("transfer", bytes);
+                sample_main_kv_stream(false);
+                const auto kv_post_file_restore = strata::program::kv_stream_telemetry::make_scope_exit(
+                    [&] { sample_main_kv_stream(false); });
+                if (strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err) !=
+                    strata::core::ConversationRestore::restored) {
+                    // validated above: a failure here is a transfer failure, after device writes began - never
+                    // decode from a partial state; the server starts the engine again
+                    std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
+                                 err.c_str());
+                    std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
+                                err.c_str());
+                    std::fflush(stdout);
+                    return false;
+                }
+                live = std::move(image.live.ids);
+                live_imgs = std::move(image.live.imgs);
+                checks = std::move(image.checkpoints);
+                for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
+                cvec_cached = image.cvec;
+                live_ok = true;
+                if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
+                    nan_flush = false;
+                    const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
+                    std::fprintf(stderr, "strata serve: after non-finite logits (#879): the restored session "
+                                         "replaces the live one; dropped %zu parked conversation%s\n", n_parked,
+                                 n_parked == 1 ? "" : "s");
+                }
+                std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
+                             "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
+                             ms(), read_ms);
+                std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
+            }
+            std::fflush(stdout);
+            return true;
+        };
+
+        // Service loop: admit a command, restore its prefix, prefill the
+        // remaining prompt, then verify and publish successive decode windows.
+        for (;;) {
+            const Input input = read_command(line);
+            if (input == Input::Eof) break;
+            if (input == Input::Failed) return 1;
+
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
             if (!adapt_tick(true)) {
@@ -19196,411 +19607,45 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 return 1;
             }
             admit_slot = -1;
-            bool bgen_rewritten = false, bgen_img = false;
-            char* bgen_tail = nullptr;
-            if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
-                const bool bimg = line.rfind("BGENI ", 0) == 0;
-                char* e1 = nullptr;
-                const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
-                char* e2 = nullptr;
-                const long long mn = std::strtoll(e1, &e2, 10);
-                if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
-                    std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
-                    std::fflush(stdout);
-                    continue;
-                }
-                admit_slot = (int) b;
-                bs[(size_t) b].co_pending = false; // this BGEN consumes the protected co-read, if any
-                admit_max_new = mn;
-                co_set = std::move(co_pending);
-                co_pending.clear();
-                // Keep `line` intact and point directly at its tail `e2` to avoid copying a multi-megabyte prompt.
-                bgen_rewritten = true;
-                bgen_img = bimg;
-                bgen_tail = e2;
-            }
+            const bool batch_image = line.rfind("BGENI ", 0) == 0;
+            const bool batch_admission = batch_image || line.rfind("BGEN ", 0) == 0;
+            const char* batch_tail = batch_admission ? admit_batch(line, batch_image) : nullptr;
+            if (batch_admission && !batch_tail) continue;
             // #477: every --expert-profile-save-every minutes, before the next request (at QUIT: after the loop)
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
             if (line == "QUIT") {
-                if (ss.shared_kv && ss.shared_kv->arena) {
-                    const auto st_info = ss.shared_kv->arena->stats();
-                    std::fprintf(stderr, "strata serve: shared KV pool stats: peak_pages=%lld/%lld (%.1f%%), used=%lld, allocs=%llu, frees=%llu, cow_copies=%llu, prefix_shares=%llu (%llu pages shared), evicts=%llu (%llu pages)\n",
-                                 (long long) st_info.peak_used_pages, (long long) st_info.total_pages,
-                                 st_info.total_pages > 0 ? 100.0 * (double) st_info.peak_used_pages / (double) st_info.total_pages : 0.0,
-                                 (long long) st_info.used_pages,
-                                 (unsigned long long) st_info.alloc_ops, (unsigned long long) st_info.free_ops,
-                                 (unsigned long long) st_info.cow_page_copies,
-                                 (unsigned long long) st_info.prefix_share_calls,
-                                 (unsigned long long) st_info.prefix_shared_pages,
-                                 (unsigned long long) st_info.evict_ops,
-                                 (unsigned long long) st_info.evicted_pages);
-                }
-                if (auto* mb = mtp_shared_binding()) {
-                    const auto st_info = mb->arena->stats();
-                    std::fprintf(stderr, "strata serve: MTP shared KV pool stats: peak_pages=%lld/%lld (%.1f%%), used=%lld, allocs=%llu, frees=%llu, cow_copies=%llu, prefix_shares=%llu (%llu pages shared), evicts=%llu (%llu pages)\n",
-                                 (long long) st_info.peak_used_pages, (long long) st_info.total_pages,
-                                 st_info.total_pages > 0 ? 100.0 * (double) st_info.peak_used_pages / (double) st_info.total_pages : 0.0,
-                                 (long long) st_info.used_pages,
-                                 (unsigned long long) st_info.alloc_ops, (unsigned long long) st_info.free_ops,
-                                 (unsigned long long) st_info.cow_page_copies,
-                                 (unsigned long long) st_info.prefix_share_calls,
-                                 (unsigned long long) st_info.prefix_shared_pages,
-                                 (unsigned long long) st_info.evict_ops,
-                                 (unsigned long long) st_info.evicted_pages);
-                }
-                if (slot_kv_elastic && kvg.slot_borrow) {
-                    std::fprintf(stderr, "strata serve: STRATA_SLOT_KV_ELASTIC stats: grows=%lld, trims=%lld, evicted=%lld, refilled=%lld, fresh_chunks=%lld\n",
-                                 (long long) kvg.grows, (long long) kvg.trims, (long long) kvg.evicted,
-                                 (long long) kvg.refilled, (long long) kvg.fresh);
-                }
+                report_shutdown();
                 break;
             }
-            // the watchdog watches a request from here until this iteration ends, whichever way it ends
-            struct BusyScope {
-                BusyScope() {
-                    strata::core::progress().allow_until_ms.store(0);
-                    strata::core::progress().busy.store(true);
-                    strata::core::progress_at("request");
-                }
-                ~BusyScope() {
-                    strata::core::progress().busy.store(false);
-                    strata::core::progress().allow_until_ms.store(0);
-                    strata::core::progress_at("idle");
-                    g_gpu_pause_idle.idle(gpu_pause_now());   // the gap to the next request starts here, whichever way this one ended
-                }
-            } busy_scope;
-            {   // AMD on Linux: the driver's GPU pause counter, once per request; a pause since the engine went idle gets its own line
-                const int64_t pause_begin = gpu_pause_now();
-                const std::string gap_line = g_gpu_pause_idle.begin(pause_begin);
-                if (!gap_line.empty()) std::fprintf(stderr, "%s\n", gap_line.c_str());
-                g_req_gpu_pause_ms.store(pause_begin);
-            }
-            {   // #2065: said, never changed - the free VRAM now (the verify windows' captures and the batch layouts
-                // eat into what startup reported), once per 128 MiB lower it gets
-                size_t vf_b = 0, vt_b = 0;
-                if (cudaMemGetInfo(&vf_b, &vt_b) == cudaSuccess) {
-                    // the same figure as the start-up line's: the smaller of the runtime's and the card's own (strata/core/device.hpp)
-                    const int64_t vf = (int64_t) (std::min(vf_b, strata::core::device_free_bytes()) >> 20);
-                    g_req_vram_free_mib.store(vf);
-                    static int64_t low_said_at = INT64_MAX;
-                    static bool uma_said = false;
-                    if (vf < kVramSafeMib && g_uma_pinned_complement.load()) {
-                        // Round 0216: a note, once, no reserve advice (see g_uma_pinned_complement)
-                        if (!uma_said) {
-                            uma_said = true;
-                            std::fprintf(stderr, "strata serve: Only %lld MiB of graphics memory reported free at the start of this request. "
-                                                 "On this PC the figure reads low because the graphics chip shares the system memory. "
-                                                 "If decode drops to a few tok/s, lower --max-context.\n", (long long) vf);
-                        }
-                    } else
-                    if (strata::core::vram_request_note_due(vf, g_startup_vram_free_mib.load(), kVramSafeMib) && vf + 128 <= low_said_at) {
-                        // item 17 (0.1.63): said when the free memory fell since the start-up line or is under 512 MiB, not at every first
-                        // request of a card the cache has filled on purpose
-                        low_said_at = vf;
-                        std::fprintf(stderr, "strata serve: %lld MiB of the card's memory are free at the start of this request. "
-                                             "The model and its cache use most of the card on purpose, and the display and other "
-                                             "programs use some. Below %lld MiB %s can move GPU memory to system RAM, and decode can "
-                                             "then fall to a few tokens a second. If decode speed is normal, nothing needs to be "
-                                             "done. If it drops: add --vram-reserve-mib %lld to the config's args, or lower "
-                                             "--max-context.\n", (long long) vf, (long long) kVramSafeMib,
-#ifdef _WIN32
-                                     "Windows",
-#else
-                                     "the driver",
-#endif
-                                     (long long) strata::core::vram_request_reserve_mib(o.vram_reserve_mib, vf, kVramSafeMib));
-                    }
-                }
-            }
-            // a STOP that arrived between requests is stale.  A GEN / GENI line had it cleared as it was queued (one
-            // sent after it is for it); a BGEN (admit_slot set) and every other line are cleared here as before, unless
-            // a GEN / GENI already waits behind this line (SAVE, GEN, STOP all read before SAVE is handled): its STOP is
-            // then in the flags.  Checked and cleared under the reader's lock, so a GEN it queues now is seen or comes after
-            {
-                std::lock_guard<std::mutex> lk(in_mu);
-                bool gen_waits = false;
-                for (const std::string& q : in_lines)
-                    if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
-                if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
-                    stop_req.store(false);
-                    g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
-                }
-            }
+
+            RequestBusyScope busy_scope;
+            report_request_resources(o);
+            clear_stale_stop(line);
             err.clear();
-            // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
-            // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
-            // RESTORED <tokens> <bytes> <ms>; SERR <invalid|storage|memory|io> <published 0|1> <reason> for a refusal
-            // or failure that leaves the engine in step (the live session as it was, unless published=1 says the new
-            // file already replaced the old one); FATAL <reason> (and the engine exits) for a restore transfer that
-            // failed after the device state was touched.  On the way: SESSION <done> <total> after every block of
-            // the file moved (at most 16 MiB), and SWAIT <phase> <seconds> before a step that blocks in one call
-            // (fingerprint file, state capture, file flush, rename + folder flush, validation, device transfer):
-            // that step is allowed <seconds> (session_phase_limit_s) by the watchdog and by the server, no more.
-            // (A verifier commit that fails before the command still answers ERR and exits, as for a request.)
-            if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
-                const bool save = line[0] == 'S';
-                const std::string path = line.substr(save ? 5 : 8);
-                const auto t0 = Clock::now();
-                auto ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
-                auto refuse = [&](const std::string& why, strata::core::SessionError kind = strata::core::SessionError::invalid,
-                                  bool published = false) {
-                    std::fprintf(stderr, "strata serve: session %s %s: %s\n", save ? "save" : "restore", path.c_str(),
-                                 why.c_str());
-                    std::string one = why;   // one protocol line
-                    for (char& c : one) if (c == '\n' || c == '\r') c = ' ';
-                    std::printf("SERR %s %d %s\n", strata::core::session_error_name(kind), published ? 1 : 0, one.c_str());
-                    std::fflush(stdout);
-                    err.clear();
-                };
-                auto moving = [&](uint64_t done, uint64_t total) {
-                    strata::core::progress_at(save ? "writing a session file, MiB" : "reading a session file, MiB",
-                                              (int64_t) (done >> 20));
-                    strata::core::progress_allow(0);   // a block moved: the ordinary watchdog limit again, and a beat
-                    std::printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
-                    std::fflush(stdout);
-                };
-                // a step that blocks in one call: its explicit allowance, on both sides, announced before it starts
-                auto blocking = [&](const char* phase, uint64_t bytes) {
-                    const int64_t s = strata::core::session_phase_limit_s(bytes);
-                    strata::core::progress_at(phase);
-                    strata::core::progress_allow(s);
-                    std::printf("SWAIT %s %lld\n", phase, (long long) s);
-                    std::fflush(stdout);
-                };
-                strata::core::progress_at(save ? "saving a session" : "restoring a session");
-                // the background copy of the last turn checkpoint (STRATA_CKPT_ASYNC) lands before anything below copies, frees
-                // or writes the checkpoints (a join inside the session file writer would match only the copy of a checkpoint)
-                strata::core::conversation_checkpoint_join(nullptr);
-                strata::core::conversation_park_join();   // (STRATA_PARK_ASYNC: the last park's K/V)
-                if (path.empty()) { refuse("missing path"); continue; }
-                if (!stages.empty() || multi_gpu) { refuse("session files do not support --layer-split"); continue; }
-                if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
-                if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
-                const auto* session_draft = use_mtp ? &mtp.kv_state() : nullptr;
-                if (!ver.wait_commit(err)) {
-                    std::printf("ERR %s\n", err.c_str());
-                    return 1;
-                }
-                strata::core::SessionFileIdentity id;
-                try {
-                    if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
-                        refuse(err, strata::core::SessionError::io);
-                        continue;
-                    }
-                } catch (const std::bad_alloc&) {
-                    refuse("session identity: out of memory", strata::core::SessionError::memory);
-                    continue;
-                } catch (const std::exception& e) {
-                    refuse(std::string("session identity: ") + e.what(), strata::core::SessionError::io);
-                    continue;
-                }
-                if (save) {
-                    if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
-                    size_t bytes = 0, kept = 0;
-                    double capture_ms = 0;
-                    try {
-                        // RAM PREFLIGHT for the save (not a reservation), BEFORE anything is copied: the deepest
-                        // checkpoint is chosen by reference, and the copies it will take (the list below and the one
-                        // in `meta`), the copied live running state with its tokens and images, the K/V source
-                        // directory and the 16 MiB write buffer are asked for above the parking floor.  Only the
-                        // deepest checkpoint goes to disk (the next turn's resume point); the K/V is streamed from
-                        // the authoritative pools straight into the file, without a full host capture.
-                        strata::core::SessionSaveLive sl;
-                        {
-                            strata::core::ConversationStateSizes z;
-                            std::string why;
-                            uint64_t state = UINT64_MAX;   // unknown sizes: the preflight refuses rather than guesses
-                            if (strata::core::conversation_session_sizes(g, ss, z, why)) {
-                                const uint64_t q = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0);
-                                const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
-                                if (q == 0 || per <= (UINT64_MAX - z.gdn - z.ple) / q) state = z.gdn + z.ple + q * per;
-                            }
-                            sl.state_bytes = state;
-                            sl.tokens = live.size();
-                            sl.images = live_imgs.size();
-                            sl.kv_layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) + (session_draft ? 1 : 0);
-                        }
-                        const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-                        pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session save)
-                        if (o.session_save_reclaim) {
-                            const auto freed = strata::core::session_save_reclaim(
-                                checks, conversations, sl, floor, strata::core::available_host_bytes);
-                            if (freed.bytes || freed.checkpoints || freed.parked) {
-                                // A removed tail must not mark a later checkpoint at this length as a tail.
-                                if (tail_ckpt_len >= 0 && std::none_of(checks.begin(), checks.end(), [&](const auto& c) {
-                                        return int64_t(c.ids.size()) == tail_ckpt_len;
-                                    })) tail_ckpt_len = -1;
-                                std::fprintf(stderr, "strata serve: save reclaimed %zu checkpoints, %zu parked, "
-                                                     "%zu host bytes; checking RAM again\n",
-                                             freed.checkpoints, freed.parked, freed.bytes);
-                            }
-                        }
-                        auto admit = [&](uint64_t need, std::string& why) {
-                            const auto mem = strata::core::sample_host_memory();
-                            const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
-                            if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
-                            why = "not enough RAM to save the session (" +
-                                  (need == UINT64_MAX ? std::string("unknown") : std::to_string(need >> 20)) +
-                                  " MiB plus a floor of " + std::to_string((long long) o.conversation_cache_min_free_mib) +
-                                  " MiB needed, " + ram_note(mem) + ")";
-                            return false;
-                        };
-                        std::vector<ConvCheckpoint> disk_checks;
-                        std::string why;
-                        if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why)) {
-                            refuse(why, strata::core::SessionError::memory);
-                            continue;
-                        }
-                        kept = disk_checks.size();
-                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
-                        strata::core::SavedConversation meta;
-                        std::vector<strata::core::SessionKvSource> sources;
-                        // the live running state comes off the device in one synchronous copy
-                        blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
-                        if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, session_draft,
-                                                                         err)) {
-                            refuse(err, strata::core::SessionError::io);
-                            continue;
-                        }
-                        capture_ms = ms();
-                        strata::core::SessionWriteOptions wo;
-                        wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
-                        wo.progress = moving;
-                        wo.phase = blocking;
-                        strata::core::SessionStatus st;
-                        if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
-                            refuse(err, st.error, st.published);
-                            continue;
-                        }
-                        if (st.dir_flush_unsupported)
-                            std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
-                                                 "folder, so the new name is not flushed\n", path.c_str());
-                    } catch (const std::bad_alloc&) {
-                        refuse("not enough RAM to save the session", strata::core::SessionError::memory);
-                        continue;
-                    }
-                    std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
-                                 "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
-                                 path.c_str(), ms(), capture_ms);
-                    std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
-                } else {
-                    strata::core::SavedConversation image;
-                    size_t bytes = 0;
-                    try {
-                        // bounds this session can ever restore (geometry, layer range, tokens, checkpoints, every
-                        // state and K/V part), checked as the file is parsed and before each array is allocated; the
-                        // file size follows from them.  The RAM the parse needs at its peak is asked first.
-                        strata::core::SessionReadLimits limits;
-                        limits.progress = moving;
-                        const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-                        pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session load)
-                        limits.admit = [floor, &o](uint64_t need, std::string& why) {
-                            const auto mem = strata::core::sample_host_memory();
-                            const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
-                            if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
-                            why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                  std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
-                                  ram_note(mem) + ")";
-                            return false;
-                        };
-                        if (!strata::core::conversation_session_read_limits(
-                                limits, ss, g, session_draft, (uint64_t) o.max_context,
-                                (uint64_t) std::max(o.prompt_cache, 1), err)) {
-                            refuse(err, strata::core::SessionError::io);
-                            continue;
-                        }
-                        strata::core::SessionStatus st;
-                        if (!strata::core::session_file_read(path, id, image, bytes, err, limits, &st)) {
-                            refuse(err, st.error);
-                            continue;
-                        }
-                    } catch (const std::bad_alloc&) {
-                        refuse("not enough RAM to read the session", strata::core::SessionError::memory);
-                        continue;
-                    }
-                    const double read_ms = ms();
-                    // the whole image against this engine, still without any device write
-                    blocking("validate", bytes);
-                    if (!strata::core::conversation_snapshot_validate(image, ss, g, session_draft, err)) {
-                        refuse(err);
-                        continue;
-                    }
-                    // the elastic K/V (--kv-grow) or lazy host copy maps only the cells it has grown to: make room for the file's cells
-                    if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
-                        refuse(kvg.on ? "the K/V cannot grow to the saved conversation: no VRAM is left"
-                                      : "the K/V cannot grow to the saved conversation: no pinned RAM is left",
-                               strata::core::SessionError::memory);
-                        continue;
-                    }
-                    conversations.take_reuse();   // retained K/V described the outgoing session
-                    live_ok = false;
-                    if (any_shared_kv() && !image.live.ids.empty()) {
-                        truncate_main_shared_kv(0, nullptr);
-                        const int64_t ps = shared_kv_page_size();
-                        const int64_t need_p = ((int64_t) image.live.ids.size() + ps - 1) / ps;
-                        if (!evict_idle_shared_kv(need_p, -1, -1, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
-                            release_main_shared_kv();
-                            refuse(shared_kv_format_oom(need_p), strata::core::SessionError::memory);
-                            continue;
-                        }
-                    }
-                    // host -> device in synchronous copies of the whole state: one bounded allowance
-                    blocking("transfer", bytes);
-                    sample_main_kv_stream(false);
-                    const auto kv_post_file_restore = strata::program::kv_stream_telemetry::make_scope_exit(
-                        [&] { sample_main_kv_stream(false); });
-                    if (strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err) !=
-                        strata::core::ConversationRestore::restored) {
-                        // validated above: a failure here is a transfer failure, after device writes began - never
-                        // decode from a partial state; the server starts the engine again
-                        std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
-                                     err.c_str());
-                        std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
-                                    err.c_str());
-                        std::fflush(stdout);
-                        return 1;
-                    }
-                    live = std::move(image.live.ids);
-                    live_imgs = std::move(image.live.imgs);
-                    checks = std::move(image.checkpoints);
-                    for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
-                    cvec_cached = image.cvec;
-                    live_ok = true;
-                    if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
-                        nan_flush = false;
-                        const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
-                        std::fprintf(stderr, "strata serve: after non-finite logits (#879): the restored session "
-                                             "replaces the live one; dropped %zu parked conversation%s\n", n_parked,
-                                     n_parked == 1 ? "" : "s");
-                    }
-                    std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
-                                 "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
-                                 ms(), read_ms);
-                    std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
-                }
-                std::fflush(stdout);
+            const bool save = line.rfind("SAVE ", 0) == 0;
+            if (save || line.rfind("RESTORE ", 0) == 0) {
+                if (!handle_session_file(save, line.substr(save ? 5 : 8))) return 1;
                 continue;
             }
-            const bool geni = bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0);
-            const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
-            if (is_gen) {
-                refresh_file_tier();
-                if (dc_learning || dc_calib) {   // the request's arrival, before its prompt is read: a pause since the last one ended starts a new busy run
-                    const Clock::time_point dc_now = Clock::now();
-                    if (strata::spec::CostLearner::starts_busy_run(dc_seen_request, std::chrono::duration<double>(dc_now - dc_last_end).count(), dc_learning)) dc_busy_since = dc_now;
-                    dc_seen_request = true;
-                }
-            }
-            if (!is_gen) {
+
+            const bool geni = batch_image || line.rfind("GENI ", 0) == 0;
+            if (!batch_admission && !geni && line.rfind("GEN ", 0) != 0) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
+            refresh_file_tier();
+            if (dc_learning || dc_calib) {   // the request's arrival, before its prompt is read: a pause since the last one ended starts a new busy run
+                const Clock::time_point dc_now = Clock::now();
+                if (strata::spec::CostLearner::starts_busy_run(dc_seen_request, std::chrono::duration<double>(dc_now - dc_last_end).count(), dc_learning)) dc_busy_since = dc_now;
+                dc_seen_request = true;
+            }
             strata::core::SharedKvMainUse request_main(main_ss_in_use);
-            char* endp = bgen_rewritten ? bgen_tail : nullptr;
-            const long long max_new = bgen_rewritten ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
-            auto [request, payload] = strata::program::parse_request_options(endp, o.pcie_frac, o.spec_min_p);
+            char* endp = nullptr;
+            const long long max_new = batch_admission ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+            auto [request, payload] = strata::program::parse_request_options(
+                batch_admission ? batch_tail : endp, o.pcie_frac, o.spec_min_p);
             strata::prefill::Prefill::set_pipe_request(request.pipe);   // every request sets it: none carries over
             if (reference_slots && request.pcie_frac != 1.0) {
                 std::printf("ERR reference placement requires pcie_frac=1\n");
@@ -19617,23 +19662,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 std::printf("ERR linear requires greedy decoding\n");
                 continue;
             }
-            // per-request sampling for the verify window's head (greedy when temperature is absent)
-            auto request_sampling = [&]() {
-                strata::kernels::SamplerParams s;
-                s.greedy = request.temperature <= 0.0f;
-                s.temperature = request.temperature;
-                s.top_p = request.top_p;
-                s.top_k = request.top_k;
-                s.seed = request.seed ? request.seed
-                                  : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
-                s.min_p = std::clamp(request.min_p, 0.0f, 1.0f);
-                s.penalty_last_n = std::max(request.penalty_last_n, 0);
-                s.penalty_repeat = request.penalty_repeat;
-                s.penalty_freq = request.penalty_freq;
-                s.penalty_present = request.penalty_present;
-                s.counter = 0;
-                return s;
-            };
             std::string emb_path;
             if (geni && payload != nullptr) {
                 while (*payload == ' ') ++payload;
@@ -22792,7 +22820,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 return 1;
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
-            strata::kernels::SamplerParams req_sp = request_sampling();
+            strata::kernels::SamplerParams req_sp = request_sampling(request);
             if (!ver.set_logit_bias(req_bias, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -26365,7 +26393,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, logged_checks, cancelled ? " (cancelled)" : "");
-            if (linear_on && !bgen_rewritten) {
+            if (linear_on && !batch_admission) {
                 linear_gen.emitted = produced_n;
                 linear_gen.report(linear_source, 0, true);
             }
