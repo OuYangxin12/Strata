@@ -74,7 +74,21 @@ static bool check_commit() {
     return in[1] == 8 && in[3] == 10 && merged.rows == 4 && merged.first_output == 3;
 }
 
+// Invalid attempts cannot overwrite the preceding window's row assignments.
+static bool check_slot_rows() {
+    int slots[3] = {};
+    int64_t positions[3] = {};
+    if (!decode::index_slot_rows(0, 8, 3, slots, positions)) return false;
+    if (decode::index_slot_rows(2, 12, 4, slots, positions)) return false;
+    if (decode::index_slot_rows(-1, 12, 1, slots, positions)) return false;
+    if (decode::index_slot_rows(2, 12, 0, slots, positions)) return false;
+    if (!decode::index_slot_rows(2, 15, 2, slots, positions)) return false;
+    return slots[0] == 2 && slots[1] == 2 && slots[2] == 0 &&
+           positions[0] == 15 && positions[1] == 16 && positions[2] == 10;
+}
+
 int main() {
+    if (!check_slot_rows()) return std::fprintf(stderr, "slot indexing failed\n"), 1;
     if (!check_prefix()) return std::fprintf(stderr, "prefix selection failed\n"), 1;
     if (!check_linear()) return std::fprintf(stderr, "linear anchor check failed\n"), 1;
     if (!check_tree()) return std::fprintf(stderr, "tree compaction failed\n"), 1;

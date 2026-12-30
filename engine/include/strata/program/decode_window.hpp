@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstddef>
 #include <vector>
 
 namespace strata::program::decode {
@@ -53,6 +54,18 @@ inline int tree_rows(const spec::TreePlan16& tree, int rows, int32_t* inputs, in
 inline int linear_rows(spec::linear::Window& staged, spec::linear::Anchor live,
                        const int32_t* inputs, const int32_t* outputs, int rows) {
     return staged.greedy(live, {inputs, outputs, rows}, [](int) { return true; });
+}
+
+// A direct slot consumes consecutive positions. Reject invalid plans before
+// writing either fixed-size verifier array.
+template<std::size_t Capacity>
+bool index_slot_rows(int slot, int64_t base, int rows, int (&slots)[Capacity], int64_t (&positions)[Capacity]) {
+    if (slot < 0 || rows <= 0 || static_cast<std::size_t>(rows) > Capacity) return false;
+    for (int i = 0; i < rows; ++i) {
+        slots[i] = slot;
+        positions[i] = base + i;
+    }
+    return true;
 }
 
 struct Commit {

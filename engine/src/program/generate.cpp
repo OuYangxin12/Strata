@@ -5503,6 +5503,48 @@ static strata::kernels::SamplerParams request_sampling(const strata::program::Re
     return s;
 }
 
+// Tokens and position stay fixed across shorter retries. Keep the chosen
+// expert callback paired with the Drive that owns its dispatch state.
+struct DecodeInput {
+    const std::vector<int32_t>& tokens;
+    int64_t position;
+    strata::core::PoolMultiFn pool;
+    Drive& drive;
+};
+
+// Indexed rows advance a single batch slot. Trees and contiguous windows use
+// the main session. Predictions are provisional until commit_window succeeds.
+static bool verify_window(strata::core::Verifier& verifier, const DecodeInput& input, int rows,
+                          std::optional<int> slot, const strata::spec::TreePlan16* tree, int32_t* predictions, std::string& error) {
+    if (slot) {
+        int slots[strata::kernels::kVerifyMaxT] = {};
+        int64_t positions[strata::kernels::kVerifyMaxT] = {};
+        if (!strata::program::decode::index_slot_rows(*slot, input.position, rows, slots, positions)) {
+            error = "invalid indexed decode window";
+            return false;
+        }
+        return verifier.run_slot_rows(slots, rows, input.tokens.data(), positions, input.pool, &input.drive, predictions, error);
+    }
+    if (tree) return verifier.run_tree16(rows, *tree, input.position, input.pool, &input.drive, predictions, error);
+    return verifier.run(rows, input.tokens.data(), input.position, input.pool, &input.drive, predictions, error);
+}
+
+// Commit the accepted path only. A zero prefix leaves every other slot intact.
+static bool commit_window(strata::core::Verifier& verifier, strata::program::decode::Commit commit,
+                          std::optional<int> slot, size_t slot_count, const int32_t* tree_path, std::string& error) {
+    if (slot) {
+        if ((size_t) *slot >= slot_count) {
+            error = "invalid decode slot";
+            return false;
+        }
+        std::vector<int> keep(slot_count, 0);
+        keep[(size_t) *slot] = commit.rows;
+        return verifier.commit_slot_prefixes(keep.data(), error);
+    }
+    if (tree_path) return verifier.commit_tree16(tree_path, commit.rows, error);
+    return verifier.commit(commit.rows, error);
+}
+
 static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** argv) {
     const bool self_commit_held_back = apply_batch_and_draft_defaults(o);
     strata::cuda_provider::DeviceProviders cuda_providers;
@@ -24647,33 +24689,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                            cudaMemcpyHostToDevice);
             };
 
-            // Verify one attempt. A reduced DFlash2 retry uses contiguous rows unless
-            // the linear plan explicitly requires indexed rows in the direct slot.
-            auto verify_window = [&](int rows, bool indexed, const strata::spec::TreePlan16* tree,
-                                     strata::core::PoolMultiFn pool_fn) {
-                if (indexed) {
-                    int slots[strata::kernels::kVerifyMaxT] = {};
-                    int64_t positions[strata::kernels::kVerifyMaxT] = {};
-                    for (int i = 0; i < rows; ++i) {
-                        slots[i] = direct_slot;
-                        positions[i] = p + i;
-                    }
-                    return ver.run_slot_rows(slots, rows, window.data(), positions, pool_fn, win_pool_user, outv.data(), err);
-                }
-                if (tree) return ver.run_tree16(rows, *tree, p, pool_fn, win_pool_user, outv.data(), err);
-                return ver.run(rows, window.data(), p, pool_fn, win_pool_user, outv.data(), err);
-            };
-
-            // Commit only the selected path. Other batch slots keep their existing state.
-            auto commit_window = [&](int rows, const int32_t* tree_path) {
-                if (batch_direct_slot) {
-                    std::vector<int> keep(bs.size(), 0);
-                    keep[(size_t) direct_slot] = rows;
-                    return ver.commit_slot_prefixes(keep.data(), err);
-                }
-                return tree_path ? ver.commit_tree16(tree_path, rows, err) : ver.commit(rows, err);
-            };
-
             // Use the same EOS set for cache truncation and token delivery.
             auto is_eos = [&](int32_t token) {
                 return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) token) != o.eos_ids.end();
@@ -25183,7 +25198,10 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     return 1;
                 }
                 const bool indexed = linear_on ? gen_plan.kernel == exec::Kernel::slot_rows : batch_direct_slot;
-                bool run_ok = verify_window(T, indexed, srv_round_tree ? &srv_tree16 : nullptr, decode_pool_fn);
+                const DecodeInput input_rows{window, p, decode_pool_fn, drive};
+                const std::optional<int> verify_slot = indexed ? std::optional<int>(direct_slot) : std::nullopt;
+                bool run_ok = verify_window(ver, input_rows, T, verify_slot, srv_round_tree ? &srv_tree16 : nullptr,
+                                            outv.data(), err);
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
                     --T;
@@ -25207,7 +25225,9 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         std::printf("ERR serial retry reservation\n");
                         return 1;
                     }
-                    run_ok = verify_window(T, linear_on && indexed, nullptr, decode_pool_fn);
+                    // Only a linear plan retains indexed verification on a shorter retry.
+                    run_ok = verify_window(ver, input_rows, T, linear_on ? verify_slot : std::nullopt, nullptr,
+                                           outv.data(), err);
                 }
                 if (!run_ok || drive.d.failed) {
                     if (!drive.d.failed && strata::core::shared_kv_is_pool_oom_error(err) &&
@@ -25306,7 +25326,8 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
-                if (!commit_window(commit.rows, srv_round_tree ? srv_tree_path : nullptr)) {
+                const std::optional<int> commit_slot = batch_direct_slot ? std::optional<int>(direct_slot) : std::nullopt;
+                if (!commit_window(ver, commit, commit_slot, bs.size(), srv_round_tree ? srv_tree_path : nullptr, err)) {
                     exit_if_gpu_fatal(err);
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
