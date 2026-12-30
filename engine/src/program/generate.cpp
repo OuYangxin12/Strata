@@ -5018,6 +5018,303 @@ static bool load_expert_layout(const Options& o, const CudaDefaults& defaults) {
     return true;
 }
 
+struct ModelMetadata {
+    strata::core::ModelGeometry geometry = strata::core::kCompiledGeometry;
+    strata::kernels::PleConsts ple = strata::kernels::ple_artifact_consts();
+    int64_t experts_per_token = geometry.n_expert_used;
+    std::string rope_type;
+    double rope_base = 0;
+    double rope_factor = 0;
+    double rope_orig_ctx = 0;
+    double ctx_train = 0;
+};
+
+// Read the first shard once. Packs without a GGUF retain the compiled geometry
+// and PLE constants. A partial set of PLE arrays cannot define a valid hash.
+static std::optional<ModelMetadata> read_model_metadata(const Options& o) {
+    ModelMetadata model;
+    if (o.native_preset.empty()) return model;
+    auto& g = model.geometry;
+    try {
+        strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
+        std::string gerr;
+        if (!strata::core::geometry_from_gguf(model_gguf, g, model.experts_per_token, gerr)) {
+            std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
+            return std::nullopt;
+        }
+        const std::string mismatch = strata::core::compiled_geometry_mismatch(g);
+        if (!mismatch.empty()) {
+            std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
+            return std::nullopt;
+        }
+        const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
+        if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) model.rope_base = v->num();
+        if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.type")) model.rope_type = v->s;
+        if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) model.rope_factor = v->num();
+        if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
+            model.rope_orig_ctx = v->num();
+        // the file's own trained context (llama.cpp's n_ctx_train, and its n_ctx_orig_yarn when the file names
+        // no original_context_length): Qwen4 ships 1048576 here, so the compiled 262144 must not stand in for it
+        if (const strata::MetaValue* v = model_gguf.get(p + "context_length")) model.ctx_train = v->num();
+        // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
+        // own values stay the default for a file that does not.
+        {
+            auto arr = [&](const char* k, std::vector<uint64_t>& out) {
+                const strata::MetaValue* v = model_gguf.get(p + k);
+                if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
+                for (const strata::MetaValue& e : v->items) out.push_back(e.u);
+                return true;
+            };
+            std::vector<uint64_t> pm, pv, po;
+            const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv), a3 = arr("ple.head_offsets", po);
+            if (a1 || a2 || a3) {
+                std::string perr;
+                if (!(a1 && a2 && a3) || !strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, model.ple, perr)) {
+                    std::fprintf(stderr, "strata generate: %s: the PLE hash constants in the model file are not usable: %s\n",
+                                 o.native_preset.c_str(), (a1 && a2 && a3) ? perr.c_str() : "one of the three arrays is missing");
+                    return std::nullopt;
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
+                     o.native_preset.c_str(), e.what());
+        return std::nullopt;
+    }
+    return model;
+}
+
+// Explicit CLI values (including none and 1) override model defaults. Install
+// the resolved constants before session initialization captures any kernels.
+static bool configure_model_rope(const Options& o, const ModelMetadata& model, strata::kernels::RopeScaling& rope_cfg) {
+    using RST = strata::kernels::RopeScalingType;
+    if (o.rope_scaling.empty() && !model.rope_type.empty()) {
+        if (model.rope_type == "linear") rope_cfg.type = RST::Linear;
+        else if (model.rope_type == "yarn") rope_cfg.type = RST::YaRN;
+        else if (model.rope_type != "none") {
+            std::fprintf(stderr, "strata generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
+                         o.native_preset.c_str(), model.rope_type.c_str());
+            return false;
+        }
+    }
+    if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;            // an explicit factor, 1 included
+    else if (model.rope_factor > 1.0) rope_cfg.factor = model.rope_factor;
+    if (o.rope_freq_base > 0) rope_cfg.freq_base = o.rope_freq_base;
+    else if (model.rope_base > 1.0) rope_cfg.freq_base = model.rope_base;
+    if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
+    else if (model.rope_orig_ctx >= 1) rope_cfg.orig_ctx = model.rope_orig_ctx;
+    else if (model.ctx_train >= 1) rope_cfg.orig_ctx = model.ctx_train;
+    rope_cfg.freq_scale_in = o.rope_freq_scale;
+    rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor
+                                                 : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
+    rope_cfg.attn_factor = o.yarn_attn_factor;
+    rope_cfg.beta_fast = o.yarn_beta_fast;
+    rope_cfg.beta_slow = o.yarn_beta_slow;
+    if (rope_cfg.type == RST::None) {
+        // none is the trained rotation, exactly: the scaling knobs are inert (the table builder and
+        // `kernel_args` ignore them), and resetting them keeps the logged/queried config honest.  Only the
+        // frequency base survives - it is the rotation itself, not a scaling knob.
+        const bool knobs = o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0 ||
+                           o.yarn_attn_factor != 1.0;
+        const double base = rope_cfg.freq_base;
+        const double trained = rope_cfg.orig_ctx;   // the model's (or --yarn-orig-ctx), before the reset
+        rope_cfg = strata::kernels::RopeScaling{};
+        rope_cfg.freq_base = base;
+        if (knobs)
+            std::fprintf(stderr, "strata generate: note: no rope scaling is active (none), so --rope-scale, "
+                                 "--rope-freq-scale and the --yarn-* knobs have no effect\n");
+        // a --max-context set by hand past the trained one ran without a word: setup adds yarn there, a config
+        // written by hand did not
+        if (trained >= 1 && (double) o.max_context > trained)
+            std::fprintf(stderr, "strata generate: WARNING: --max-context %lld is past the model's trained context "
+                                 "of %.0f and no rope scaling is active: positions past it rotate by angles the model "
+                                 "never saw, and it can lose track there. To extend the context: --rope-scaling yarn "
+                                 "--rope-scale %.3g (what setup writes above %.0f)\n",
+                         (long long) o.max_context, trained, (double) o.max_context / trained, trained);
+    }
+    // THE RESOLVED CONFIG IS VALIDATED AS A WHOLE, with the one rule every rotation site also applies
+    // (rope_scaling.hpp): the CLI ranges above cannot see a model-file value, nor a combination such as a
+    // --rope-freq-scale that turns the resolved factor non-finite.
+    if (const char* why = strata::kernels::rope_scaling_invalid(rope_cfg)) {
+        std::fprintf(stderr, "strata generate: invalid rope scaling configuration: %s (type %s, factor %g, "
+                             "freq_scale %g, base %g, original context %g)\n",
+                     why, rope_cfg.type == RST::YaRN ? "yarn" : rope_cfg.type == RST::Linear ? "linear" : "none",
+                     rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.orig_ctx);
+        return false;
+    }
+    strata::kernels::rope_scaling_set(rope_cfg);
+    if (rope_cfg.type != RST::None) {
+        const char* tn = rope_cfg.type == RST::YaRN ? "yarn" : "linear";
+        std::fprintf(stderr,
+                     "strata generate: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
+                     "--max-context %lld against a trained context of %.0f\n",
+                     tn, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.mscale(),
+                     (long long) o.max_context, rope_cfg.orig_ctx);
+        if ((double) o.max_context <= rope_cfg.orig_ctx)
+            std::fprintf(stderr,
+                         "strata generate: note: the context is within the trained %.0f - no position needs the "
+                         "extension, and the resolved scaling still applies to every angle\n",
+                         rope_cfg.orig_ctx);
+        // only when there IS a magnitude correction: YaRN's log term (ext_factor != 0) or an explicit
+        // --yarn-attn-factor; plain linear (mscale 1) has none, and saying otherwise was TODO 22
+        if (rope_cfg.mscale() != 1.0)
+            std::fprintf(stderr,
+                         "strata generate: note: the %s magnitude correction scales cos and sin by %.6f "
+                         "at every position\n",
+                         rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
+    }
+    return true;
+}
+
+// The embedding is registered by address, so its storage belongs to the server.
+static int load_native_embedding(const Options& o, const strata::core::ModelGeometry& g,
+                                 strata::core::NativeEmbed& native_embed) {
+    std::string err;
+    if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
+        (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
+        std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
+                             "and --prefill CHUNK\n", o.pack.c_str());
+        return 2;
+    }
+    const auto embed_t0 = std::chrono::steady_clock::now();
+    if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
+                           g.n_vocab, err)) {
+        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        return 1;
+    }
+    strata::core::set_native_embed(&native_embed);
+    std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
+                         "%s %s (%.0f MiB, %.1f s)\n",
+                 o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
+                 strata::gguf_type_name((uint32_t) native_embed.type()),
+                 native_embed.in_vram() ? "in VRAM" : "in mapped host memory",
+                 (double) native_embed.bytes() / 1048576.0,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
+    return 0;
+}
+
+// Skip canonical copies of tensors served by the native loaders.
+static std::optional<std::set<std::string>> native_weight_names(const Options& o, bool native_pack) {
+    std::string err;
+    std::set<std::string> skip;
+    if (!o.keep_canonical) {
+        if (!o.native_dense_gguf.empty() &&
+            !strata::core::NativeDense::served_names(o.native_dense_gguf, o.native_ple_key, skip, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return std::nullopt;
+        }
+        if (!o.native_head_gguf.empty()) skip.insert("output.weight");
+        // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
+        if (!native_pack) skip.erase("blk.1.ple_key.weight");
+        // #326: a --compat-bf16 pack (OrcaRouter IQ3_XXS) keeps its BF16 key in the arena
+        if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return std::nullopt;
+        }
+        if (native_pack) skip.insert("token_embd.weight");
+        // STRATA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
+        // quantizes them from the pack file), so their bf16 copy is not loaded
+        if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested())
+            strata::core::NativeDense::add_hc_skip(o.pack, skip);
+    }
+    return skip;
+}
+
+// Load packed weights before dense projections, which bind to the same table.
+static bool load_model_weights(const Options& o, const strata::core::ModelGeometry& g,
+                               std::set<std::string> skip, strata::core::WeightTable& wt,
+                               strata::core::NativeDense& native_dense) {
+    std::string err;
+    // Session sizing must see the same native kernel settings as execution.
+    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
+    strata::kernels::native_rope_set_enabled(o.native_rope);
+    // STRATA_HC_REQ8=1 (opt-in, changes the output): the hyper-connection projections are not loaded as BF16;
+    // load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and the freed VRAM
+    // goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
+    const bool hc_q8 = ::strata::program::RuntimeConfig::value("STRATA_HC_REQ8") != nullptr && std::atoi(::strata::program::RuntimeConfig::value("STRATA_HC_REQ8")) != 0;
+    if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
+    uint64_t pool_bytes = 0;
+    void* arena = nullptr;
+    auto load_t0 = std::chrono::steady_clock::now();
+    auto load_s = [&] {
+        const auto t = std::chrono::steady_clock::now();
+        const double seconds = std::chrono::duration<double>(t - load_t0).count();
+        load_t0 = t;
+        return seconds;
+    };
+    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        return false;
+    }
+    if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
+        // #486: the arena is the first large allocation and its size does not depend on the context, so what is
+        // missing is held by something else: say how much was free
+        cudaGetLastError();
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        std::fprintf(stderr, "strata generate: cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
+                             "MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert "
+                             "caches: another program (or an engine that is still exiting) holds the rest - "
+                             "nvidia-smi / rocm-smi lists them\n",
+                     (unsigned long long) pool_bytes, cudaGetErrorString(ce), (unsigned long long) (free_b >> 20),
+                     (unsigned long long) (total_b >> 20));
+        {   // #3797: every card of the run, and who else is on it
+            std::vector<int> report_devs;
+            int cur = 0;
+            if (cudaGetDevice(&cur) == cudaSuccess) report_devs.push_back(cur); else (void) cudaGetLastError();
+            print_startup_gpu_report(report_devs);
+        }
+        return false;
+    }
+    mem_mark("the CUDA context and the weight arena");
+    load_t0 = std::chrono::steady_clock::now();
+    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        return false;
+    }
+    if (hc_q8) {
+        uint64_t qb = 0;
+        if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return false; }
+        std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
+                             "%llu MiB\n", (unsigned long long) (qb >> 20));
+    }
+    std::fprintf(stderr, "strata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
+                         "skipped: served natively)\n",
+                 (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
+    mem_mark("the pack weights");
+    if (!o.native_dense_gguf.empty()) {
+        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+            std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
+            return false;
+        }
+        std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
+                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+    }
+    mem_mark("the native dense projections");
+    return true;
+}
+
+// Select the kernels before session sizing and graph capture.
+static void configure_layer_kernels(const Options& o) {
+    strata::kernels::gr_set_fp32_activations(o.gr_fp32_activations);
+    strata::kernels::gr_set_native_mmvf(o.gr_native_mmvf);
+    // Plan v0.3 P3: the fused hyper-connection read rides the native (FP32-activation) contract; the per-stage
+    // and dump measurements need the unfused layout of R, so they keep the old kernels.
+    strata::core::layer_set_fast_attn(!o.no_fast_attn);
+    strata::core::layer_set_publish_kernel(!o.no_publish_kernel);
+    strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
+    strata::core::layer_set_fast_select(!o.no_fast_select);
+    strata::core::layer_set_fused_gr(o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && !o.stage_timing);
+    strata::core::layer_set_native_bf16(o.native_bf16);
+    strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
+    strata::kernels::ple_set_native_bf16(o.native_bf16_extra);
+    strata::kernels::shared_expert_set_native_bf16(o.native_bf16_extra);
+    strata::kernels::native_moe_combine_set_enabled(o.native_moe_combine);
+    strata::kernels::native_gdn_set_enabled(o.native_gdn);
+    strata::kernels::native_router_set_enabled(o.native_router);
+    strata::kernels::native_qsa_set_enabled(o.native_qsa);
+}
+
 static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** argv) {
     const bool self_commit_held_back = apply_batch_and_draft_defaults(o);
     strata::cuda_provider::DeviceProviders cuda_providers;
@@ -5389,301 +5686,23 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
 #endif
     // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
-    strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
-    strata::kernels::PleConsts ple_consts_run = strata::kernels::ple_artifact_consts();   // the model file's PLE hash constants when it has them
-    int64_t K = g.n_expert_used;
-    // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
-    // and `session_init` below builds the rope table from it and captures the kernels reading its constants
-    // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
-    // scanning gigabytes of shards first.  Precedence: an EXPLICIT flag over the model file's rope keys over
-    // the struct defaults.  The empty --rope-scaling and the 0 --rope-scale mean the flag is absent, so the
-    // model file decides; an explicit value - `none` and `1` included, the opt-outs - wins over the model file.
-    {
-        // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
-        // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
-        std::string gguf_rope_type;
-        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0, gguf_ctx_train = 0;
-        if (!o.native_preset.empty()) {
-            // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
-            // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
-            // sizes: a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10.
-            try {
-                strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
-                std::string gerr;
-                if (!strata::core::geometry_from_gguf(model_gguf, g, K, gerr)) {
-                    std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
-                    return 1;
-                }
-                const std::string mismatch = strata::core::compiled_geometry_mismatch(g);
-                if (!mismatch.empty()) {
-                    std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
-                    return 1;
-                }
-                const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
-                if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
-                if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.type")) gguf_rope_type = v->s;
-                if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
-                if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
-                    gguf_rope_orig_ctx = v->num();
-                // the file's own trained context (llama.cpp's n_ctx_train, and its n_ctx_orig_yarn when the file names
-                // no original_context_length): Qwen4 ships 1048576 here, so the compiled 262144 must not stand in for it
-                if (const strata::MetaValue* v = model_gguf.get(p + "context_length")) gguf_ctx_train = v->num();
-                // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
-                // own values stay the default for a file that does not.
-                {
-                    auto arr = [&](const char* k, std::vector<uint64_t>& out) {
-                        const strata::MetaValue* v = model_gguf.get(p + k);
-                        if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
-                        for (const strata::MetaValue& e : v->items) out.push_back(e.u);
-                        return true;
-                    };
-                    std::vector<uint64_t> pm, pv, po;
-                    const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv), a3 = arr("ple.head_offsets", po);
-                    if (a1 || a2 || a3) {
-                        std::string perr;
-                        if (!(a1 && a2 && a3) || !strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, ple_consts_run, perr)) {
-                            std::fprintf(stderr, "strata generate: %s: the PLE hash constants in the model file are not usable: %s\n",
-                                         o.native_preset.c_str(), (a1 && a2 && a3) ? perr.c_str() : "one of the three arrays is missing");
-                            return 1;
-                        }
-                    }
-                }
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
-                             o.native_preset.c_str(), e.what());
-                return 1;
-            }
-        }
-        using RST = strata::kernels::RopeScalingType;
-        if (!o.rope_scaling.empty()) {
-            // the early validation pinned the spelling; `none` here is the CLI opting OUT of the model file's keys
-            if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
-            else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
-            else rope_cfg.type = RST::None;
-        } else if (!gguf_rope_type.empty()) {
-            if (gguf_rope_type == "linear") rope_cfg.type = RST::Linear;
-            else if (gguf_rope_type == "yarn") rope_cfg.type = RST::YaRN;
-            else if (gguf_rope_type != "none") {
-                std::fprintf(stderr, "strata generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
-                             o.native_preset.c_str(), gguf_rope_type.c_str());
-                return 2;
-            }
-        }
-        if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;            // an explicit factor, 1 included
-        else if (gguf_rope_factor > 1.0) rope_cfg.factor = gguf_rope_factor;
-        if (o.rope_freq_base > 0) rope_cfg.freq_base = o.rope_freq_base;
-        else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
-        if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
-        else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
-        else if (gguf_ctx_train >= 1) rope_cfg.orig_ctx = gguf_ctx_train;
-        rope_cfg.freq_scale_in = o.rope_freq_scale;
-        rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor
-                                                     : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
-        rope_cfg.attn_factor = o.yarn_attn_factor;
-        rope_cfg.beta_fast = o.yarn_beta_fast;
-        rope_cfg.beta_slow = o.yarn_beta_slow;
-        if (rope_cfg.type == RST::None) {
-            // none is the trained rotation, exactly: the scaling knobs are inert (the table builder and
-            // `kernel_args` ignore them), and resetting them keeps the logged/queried config honest.  Only the
-            // frequency base survives - it is the rotation itself, not a scaling knob.
-            const bool knobs = o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0 ||
-                               o.yarn_attn_factor != 1.0;
-            const double base = rope_cfg.freq_base;
-            const double trained = rope_cfg.orig_ctx;   // the model's (or --yarn-orig-ctx), before the reset
-            rope_cfg = strata::kernels::RopeScaling{};
-            rope_cfg.freq_base = base;
-            if (knobs)
-                std::fprintf(stderr, "strata generate: note: no rope scaling is active (none), so --rope-scale, "
-                                     "--rope-freq-scale and the --yarn-* knobs have no effect\n");
-            // a --max-context set by hand past the trained one ran without a word: setup adds yarn there, a config
-            // written by hand did not
-            if (trained >= 1 && (double) o.max_context > trained)
-                std::fprintf(stderr, "strata generate: WARNING: --max-context %lld is past the model's trained context "
-                                     "of %.0f and no rope scaling is active: positions past it rotate by angles the model "
-                                     "never saw, and it can lose track there. To extend the context: --rope-scaling yarn "
-                                     "--rope-scale %.3g (what setup writes above %.0f)\n",
-                             (long long) o.max_context, trained, (double) o.max_context / trained, trained);
-        }
-        // THE RESOLVED CONFIG IS VALIDATED AS A WHOLE, with the one rule every rotation site also applies
-        // (rope_scaling.hpp): the CLI ranges above cannot see a model-file value, nor a combination such as a
-        // --rope-freq-scale that turns the resolved factor non-finite.
-        if (const char* why = strata::kernels::rope_scaling_invalid(rope_cfg)) {
-            std::fprintf(stderr, "strata generate: invalid rope scaling configuration: %s (type %s, factor %g, "
-                                 "freq_scale %g, base %g, original context %g)\n",
-                         why, rope_cfg.type == RST::YaRN ? "yarn" : rope_cfg.type == RST::Linear ? "linear" : "none",
-                         rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.orig_ctx);
-            return 2;
-        }
-        strata::kernels::rope_scaling_set(rope_cfg);
-        if (rope_cfg.type != RST::None) {
-            const char* tn = rope_cfg.type == RST::YaRN ? "yarn" : "linear";
-            std::fprintf(stderr,
-                         "strata generate: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
-                         "--max-context %lld against a trained context of %.0f\n",
-                         tn, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.mscale(),
-                         (long long) o.max_context, rope_cfg.orig_ctx);
-            if ((double) o.max_context <= rope_cfg.orig_ctx)
-                std::fprintf(stderr,
-                             "strata generate: note: the context is within the trained %.0f - no position needs the "
-                             "extension, and the resolved scaling still applies to every angle\n",
-                             rope_cfg.orig_ctx);
-            // only when there IS a magnitude correction: YaRN's log term (ext_factor != 0) or an explicit
-            // --yarn-attn-factor; plain linear (mscale 1) has none, and saying otherwise was TODO 22
-            if (rope_cfg.mscale() != 1.0)
-                std::fprintf(stderr,
-                             "strata generate: note: the %s magnitude correction scales cos and sin by %.6f "
-                             "at every position\n",
-                             rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
-        }
-    }
-    constexpr bool metal_window_slim = false;
+    auto metadata = read_model_metadata(o);
+    if (!metadata) return 1;
+    if (!configure_model_rope(o, *metadata, rope_cfg)) return 2;
+    auto& g = metadata->geometry;
+    auto& ple_consts_run = metadata->ple;
+    auto& K = metadata->experts_per_token;
+
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
-        if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
-            (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
-            std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
-                                 "and --prefill CHUNK\n", o.pack.c_str());
-            return 2;
-        }
-        {
-            const auto embed_t0 = std::chrono::steady_clock::now();
-            if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
-                                   g.n_vocab, err)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                return 1;
-            }
-            strata::core::set_native_embed(&native_embed);
-            std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
-                                 "%s %s (%.0f MiB, %.1f s)\n",
-                         o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
-                         strata::gguf_type_name((uint32_t) native_embed.type()),
-                         native_embed.in_vram() ? "in VRAM" : "in mapped host memory",
-                         (double) native_embed.bytes() / 1048576.0,
-                         std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
-        }
+        if (const int status = load_native_embedding(o, g, native_embed)) return status;
     }
-    // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
-    // to the expert cache with --native).  `--keep-canonical` loads both, as before.
-    std::set<std::string> skip;
-    if (!o.keep_canonical) {
-        if (!o.native_dense_gguf.empty() &&
-            !strata::core::NativeDense::served_names(o.native_dense_gguf, o.native_ple_key, skip, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
-        }
-        if (!o.native_head_gguf.empty()) skip.insert("output.weight");
-        // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
-        if (!native_pack) skip.erase("blk.1.ple_key.weight");
-        // #326: a --compat-bf16 pack (OrcaRouter IQ3_XXS) keeps its BF16 key in the arena
-        if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
-        }
-        if (native_pack) skip.insert("token_embd.weight");
-        // STRATA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
-        // quantizes them from the pack file), so their bf16 copy is not loaded
-        if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
-            strata::core::NativeDense::add_hc_skip(o.pack, skip);
-    }
-    // Session sizing must see the same native kernel settings as execution.
-    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
-    strata::kernels::native_rope_set_enabled(o.native_rope);
-    // STRATA_HC_REQ8=1 (opt-in, changes the output): the hyper-connection projections are not loaded as BF16;
-    // load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and the freed VRAM
-    // goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
-    const bool hc_req8_env = ::strata::program::RuntimeConfig::value("STRATA_HC_REQ8") != nullptr && std::atoi(::strata::program::RuntimeConfig::value("STRATA_HC_REQ8")) != 0;
-    if (hc_req8_env && multi_gpu)
-        std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
-                             "projections are used\n");
-    const bool hc_q8 = hc_req8_env && !multi_gpu;
-    if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
-    uint64_t pool_bytes = 0;
-    void* arena = nullptr;
+    auto skip = native_weight_names(o, native_pack);
+    if (!skip) return 1;
     strata::core::WeightTable wt;
-    auto load_t0 = std::chrono::steady_clock::now();
-    auto load_s = [&] {
-        const auto t = std::chrono::steady_clock::now();
-        const double seconds = std::chrono::duration<double>(t - load_t0).count();
-        load_t0 = t;
-        return seconds;
-    };
-    if (!metal_window_slim) {
-        if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
-        }
-        if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
-            // #486: the arena is the first large allocation and its size does not depend on the context, so what is
-            // missing is held by something else: say how much was free
-            cudaGetLastError();
-            size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
-            std::fprintf(stderr, "strata generate: cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
-                                 "MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert "
-                                 "caches: another program (or an engine that is still exiting) holds the rest - "
-                                 "nvidia-smi / rocm-smi lists them\n",
-                         (unsigned long long) pool_bytes, cudaGetErrorString(ce), (unsigned long long) (free_b >> 20),
-                         (unsigned long long) (total_b >> 20));
-            {   // #3797: every card of the run, and who else is on it
-                std::vector<int> report_devs;
-                int cur = 0;
-                if (cudaGetDevice(&cur) == cudaSuccess) report_devs.push_back(cur); else (void) cudaGetLastError();
-                print_startup_gpu_report(report_devs);
-            }
-            return 1;
-        }
-        mem_mark("the CUDA context and the weight arena");
-        load_t0 = std::chrono::steady_clock::now();
-        if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
-        }
-        if (hc_q8) {
-            uint64_t qb = 0;
-            if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
-            std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
-                                 "%llu MiB\n", (unsigned long long) (qb >> 20));
-        }
-        std::fprintf(stderr, "strata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
-                             "skipped: served natively)\n",
-                     (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
-        mem_mark("the pack weights");
-    } else {
-        // The Metal window reads every model tensor from the GGUF.  The CUDA-shaped packed pool and its pinned
-        // upload staging are never consumed by Metal prompt, decode, or MTP.
-        std::fprintf(stderr, "strata generate: Metal window owns model weights; skipping the shared CUDA-shaped weight arena\n");
-    }
-
     strata::core::NativeDense native_dense;
-    if (!metal_window_slim && !o.native_dense_gguf.empty()) {
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
-            std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
-            return 1;
-        }
-        std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
-                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
-    } else if (metal_window_slim && !o.native_dense_gguf.empty()) {
-        std::fprintf(stderr, "strata generate: Metal window reads native projections from the GGUF; skipping CUDA-shaped projection copies\n");
-    }
-    mem_mark("the native dense projections");   // ONE-ENG VRAM census (STRATA_TRACE=1)
-
-    strata::kernels::gr_set_fp32_activations(o.gr_fp32_activations);
-    strata::kernels::gr_set_native_mmvf(o.gr_native_mmvf);
-    // Plan v0.3 P3: the fused hyper-connection read rides the native (FP32-activation) contract; the per-stage
-    // and dump measurements need the unfused layout of R, so they keep the old kernels.
-    strata::core::layer_set_fast_attn(!o.no_fast_attn);
-    strata::core::layer_set_publish_kernel(!o.no_publish_kernel);
-    strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
-    strata::core::layer_set_fast_select(!o.no_fast_select);
-    strata::core::layer_set_fused_gr(o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && !o.stage_timing);
-    strata::core::layer_set_native_bf16(o.native_bf16);
-    strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
-    strata::kernels::ple_set_native_bf16(o.native_bf16_extra);
-    strata::kernels::shared_expert_set_native_bf16(o.native_bf16_extra);
-    strata::kernels::native_moe_combine_set_enabled(o.native_moe_combine);
-    strata::kernels::native_gdn_set_enabled(o.native_gdn);
-    strata::kernels::native_router_set_enabled(o.native_router);
-    strata::kernels::native_qsa_set_enabled(o.native_qsa);
+    if (!load_model_weights(o, g, std::move(*skip), wt, native_dense)) return 1;
+    configure_layer_kernels(o);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
@@ -7866,7 +7885,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
     strata::core::NativeHead native_head;
-    if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+    if (!o.native_head_gguf.empty()) {
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
@@ -7875,8 +7894,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         std::fprintf(stderr, "strata generate: experimental native %s head, %llu bytes, in %.1f s\n",   // (output.weight's GGUF type; it said Q5_K for every head, #6030)
                      strata::gguf_type_name((uint32_t) native_head.type()), (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
-    } else if (metal_window_slim && !o.native_head_gguf.empty()) {
-        std::fprintf(stderr, "strata generate: Metal window reads output.weight from the GGUF; skipping the CUDA-shaped native head\n");
     }
     std::vector<float> logits((size_t) n_vocab);
     mem_mark("the native head");
