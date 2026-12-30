@@ -13365,9 +13365,6 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
         CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env(), ckpt_pool_cap_env());
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
-        // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
-        // checkpoints taken inside it
-        ConvCheckpoint::PromptPlan seg_plan;
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
@@ -14490,7 +14487,6 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 }
             }
             c.used = ++check_clock;
-            if (seg_plan.chunk > 0 && L > seg_plan.from && L < seg_plan.to) c.plan = seg_plan;   // inside a planned segment
             if (as_tail) {   // only one tail checkpoint stays alive: the previous request's goes
                 const int64_t old_tail = tail_ckpt_len;
                 auto old = [&](const ConvCheckpoint& k) { return old_tail >= 0 && (int64_t) k.ids.size() == old_tail; };
@@ -16729,7 +16725,6 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
-            ConvCheckpoint::PromptPlan partial_plan;   ///< --prefill-pipe: the segment it stopped in, read on in its chunks
             // STRATA_SLOT_READ: the slot reads the next turn of its conversation in its own windows (rd_on, until the
             // reply's first token).  `rd`: the prompt tokens still to feed after `x` (from rd_at); w_rd: how many of them
             // its next window holds behind `x`, and w_rd_x: how many more it takes of the rows the group's other slots
@@ -20279,10 +20274,6 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             int slot_source = -1;
             int64_t slot_tokens = 0;
             bool resumed_from0 = false;   // a prompt read parked in a slot (BYIELD) that had started at token 0
-            // --prefill-pipe: the plan of the segment a read goes on in (a BYIELD park, a periodic checkpoint), and
-            // where it goes on; read_part reads the rest of that segment in its chunks
-            ConvCheckpoint::PromptPlan resume_plan;
-            int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
             if (o.prompt_cache > 0 && req_imgs.empty())
                 for (int b = 0; b < (int) bs.size(); ++b) {
@@ -20909,10 +20900,8 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 }
                 const bool was_partial = bs[(size_t) direct_slot].partial;
                 const bool was_partial_from0 = bs[(size_t) direct_slot].partial_from0;
-                const ConvCheckpoint::PromptPlan was_partial_plan = bs[(size_t) direct_slot].partial_plan;
                 if (iplan.clear_target_partial) {
                     bs[(size_t) direct_slot].partial = false;
-                    bs[(size_t) direct_slot].partial_plan = {};
                 }
                 using IA = strata::program::batch_direct_slot::IngressAction;
                 if (iplan.action == IA::ReuseSlotInPlace) {
@@ -20920,9 +20909,6 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     BSlot& dsl = bs[(size_t) direct_slot];
                     if (was_partial) {
                         resumed_from0 = was_partial_from0;
-                        resume_plan = was_partial_plan;
-                        resume_plan_at = slot_tokens;
-                        resume_plan_end = resume_plan.to;
                     }
                     checks = std::move(dsl.checks);
                     dsl.checks.clear();
@@ -21030,11 +21016,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     // checkpoints as if it had not stopped
                     if (slot_ck == nullptr && bs[(size_t) slot_source].partial && admit_slot == slot_source) {
                         resumed_from0 = bs[(size_t) slot_source].partial_from0;
-                        resume_plan = bs[(size_t) slot_source].partial_plan;
-                        resume_plan_at = slot_tokens;
-                        resume_plan_end = resume_plan.to;
                         bs[(size_t) slot_source].partial = false;
-                        bs[(size_t) slot_source].partial_plan = {};
                     }
                     // the slot's checkpoints come along (the one continued from, and any shorter one: prefixes of what
                     // was copied back, their K/V cells with it), so the chain keeps its branch points and the parked
@@ -21485,28 +21467,6 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             // Re-observe post-reset baselines (borrow / incoming / session_zero / reread) before prefill or
             // token-1 admission runs, so resets to 0 are captured without undercounting the next admission.
             if (o.batch > 1 && !bslot_ss.empty()) (void) sample_batch_kv_stream();
-            // --prefill-pipe: going on from a periodic checkpoint taken inside a planned segment (whatever restored it:
-            // a checkpoint of this session, of a slot or of a parked conversation), the rest of that segment is read
-            // in its chunks.  STRATA_CKPT_REREAD reads [0, resume) again in the chunks the saving read had, which it
-            // can only when that segment started at 0.  The BYIELD park set resume_plan above.
-            if (resume_plan.chunk <= 0 && resume > 0 && !stages.empty())
-                for (const ConvCheckpoint& k : checks)
-                    if ((int64_t) k.ids.size() == resume && k.plan.chunk > 0) {
-                        if (reread_to <= 0) {
-                            resume_plan = k.plan;
-                            resume_plan_at = resume;
-                            resume_plan_end = k.plan.to;
-                        } else if (k.plan.from == 0) {   // [0, resume) only: its end is the checkpoint
-                            resume_plan = k.plan;
-                            resume_plan_at = 0;
-                            resume_plan_end = resume;
-                        } else {
-                            std::fprintf(stderr, "strata serve: STRATA_CKPT_REREAD: the checkpoint is inside a "
-                                                 "segment that started at %lld, so a read from 0 has other chunks\n",
-                                         (long long) k.plan.from);
-                        }
-                        break;
-                    }
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
             // host copies and slots are always current (every writer writes both), so they need nothing
             if (use_mtp && resume > 0 && reread_to <= 0) active_mtp().kv_restore(resume);
@@ -21897,9 +21857,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 return strata::program::busy_piece_cap(chunk, itl_target_ms, itl_rate > 0.0 ? itl_rate : kItlSeedTokS, lo, 256);
             };
             bool itl_lent_capped = false;
-            int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
-            auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
-                seg_lend = 0;
+            auto lend = [&](int64_t tokens, std::string& e) -> bool {
                 itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 if (!pending.empty()) adapt_quiesce();                 // zero-stall safety: never lend slots while async promo copies are in flight
@@ -21937,10 +21895,8 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 const int64_t want_seg = o.prefill_head_alias ? o.prefill_chunk
                                        : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small)
                                                                                      : want_full;
-                // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
-                const int64_t want_raw = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
-                const int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
-                itl_lent_capped = want < want_raw;
+                const int64_t want = itl_cap_chunk(want_seg);
+                itl_lent_capped = want < want_seg;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
@@ -22097,14 +22053,12 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                         }
                     p.lent_chunk = want_p;
                 }
-                for (const PfPart& p : pf_parts)
-                    if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);
                 if (any) res_upload();
                 if (itl_lent_capped) {
                     int64_t n_lent = 0;
                     for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
                     std::fprintf(stderr, "strata batch: busy lend cap %lld -> %lld tokens (%lld cache slots lent, target %.0f ms)\n",
-                                 (long long) want_raw, (long long) want, (long long) n_lent, itl_target_ms);
+                                 (long long) want_seg, (long long) want, (long long) n_lent, itl_target_ms);
                     std::fflush(stderr);
                 }
                 if (trace) {
@@ -22151,50 +22105,10 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             int64_t co_lcp_cut = -1;
             bool co_suffix_done = false;
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
-                // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
-                // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
-                // the same chunks whether it is read in one run, in pieces beside decoding slots, or goes on after a
-                // BYIELD or from a checkpoint.  Without the pipe nothing here changes: runs read in the buffers' chunk.
-                ConvCheckpoint::PromptPlan plan;
-                if (!stages.empty()) {
-                    if (resume_plan.chunk > 0 && a0 == resume_plan_at) {
-                        using strata::prefill::Prefill;
-                        const ConvCheckpoint::PromptPlan& rp = resume_plan;
-                        if (b0 == resume_plan_end && rp.from >= 0 && rp.from <= a0 && (a0 - rp.from) % rp.chunk == 0 &&
-                            rp.chunk <= sp.chunk() && Prefill::pipe_key(rp.pipe) == Prefill::pipe_key(Prefill::pipe_setting())) {
-                            plan = rp;
-                        } else {
-                            std::fprintf(stderr, "strata prefill: the read going on at %lld is not the segment "
-                                                 "[%lld, %lld) it was planned in (%lld-token chunks): planned again\n",
-                                         (long long) a0, (long long) rp.from, (long long) rp.to, (long long) rp.chunk);
-                        }
-                        resume_plan = {};   // the first segment only
-                    }
-                    if (plan.chunk <= 0) {
-                        const int64_t c = sp.plan_chunk(b0 - a0);
-                        if (c > 0) {
-                            plan.chunk = c;
-                            plan.from = a0;
-                            plan.to = b0;
-                            plan.lend = seg_lend;
-                            plan.pipe = strata::prefill::Prefill::pipe_setting();
-                            plan.single = b0 - a0 <= c;
-                            plan.chunked = c < std::min(b0 - a0, sp.chunk());
-                            if (plan.chunked) strata::prefill::Prefill::log_plan(b0 - a0, c, sp.stage_count());
-                        }
-                    }
-                }
-                const bool planned = plan.chunk > 0;
-                const bool plan_single = planned && plan.single;
                 if (b0 - a0 > req_chunk_len) {
                     req_chunk_len = b0 - a0;
-                    req_chunk = planned ? std::min(plan.chunk, b0 - a0) : std::min(sp.chunk(), b0 - a0);
+                    req_chunk = std::min(sp.chunk(), b0 - a0);
                 }
-                seg_plan = plan;   // the checkpoints taken inside it keep it; cleared when the segment is done
-                struct SegPlanScope {
-                    ConvCheckpoint::PromptPlan& p;
-                    ~SegPlanScope() { p = {}; }
-                } seg_plan_scope{seg_plan};
                 // Opt-in STRATA_SUFFIX_BATCH_PREFILL=1: prefix-aware BCO suffix coalescing (0-ULP, 0 MiB extra VRAM).
                 // Preserves each idle follower slot's cached live/checkpoint prefix OR clones main's [0, q) prefix
                 // (zero-copy CoW under STRATA_PREFIX_COW=1), then batches all unique suffixes in ONE chunk-major MoE pass.
@@ -22688,7 +22602,6 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
-                    if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
                     if (!co_set.empty() && !co_tried && !co_suffix_done && admit_slot >= 0 && req_imgs.empty() &&
@@ -22805,17 +22718,8 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     }
                     return read_ok;
                 };
-                // (a layer split reads its stages as a pipeline over one run's chunks: beside slots a chunk at a time, with
-                // none decoding in pieces of STRATA_BATCH_YIELD_CHUNKS chunks (default 8; 0 = one run) so a BYIELD is taken)
-                static const int64_t yield_chunks = [] {
-                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_BATCH_YIELD_CHUNKS");
-                    return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 8;
-                }();
-                // a piece's chunk: the buffers' chunk, or with a plan as many whole planned chunks as that holds (the
-                // stages still pipeline inside a piece, and every piece starts on the plan's grid)
-                const int64_t C = planned ? std::max<int64_t>(1, sp.chunk() / plan.chunk) * plan.chunk
-                                          : std::max<int64_t>(sp.chunk(), 1);
-                const int64_t C_read = planned ? plan.chunk : C;   // what the yield test calls a chunk
+                // Only batched reads share the device with active writer slots.
+                const int64_t chunk = std::max<int64_t>(sp.chunk(), 1);
                 // BYIELD <ys> with the read stopped at q (nothing in flight): the part read waits in slot ys and the
                 // read ends with e = "yield" (true); false when it cannot give way there (the read goes on).  Only
                 // where the rest is read the same way after it (more than a chunk and more than a short read left),
@@ -22823,7 +22727,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
-                                     b0 - q > std::max<int64_t>(C_read, o.short_read);
+                                     b0 - q > std::max<int64_t>(chunk, o.short_read);
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -22856,7 +22760,6 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                         sl.cached_tick = ++slot_cache_clock;
                         sl.partial = true;
                         sl.partial_from0 = read_from == 0 || resumed_from0;
-                        if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
                         for (ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
@@ -22896,7 +22799,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     py_rs.text_only = req_imgs.empty();
                     py_rs.other_concurrent = conc1 && ss.shared_kv == nullptr;
                     py_rs.lends_experts = !o.no_prefill_borrow;
-                    py_rs.grid = planned ? plan.chunk : C;
+                    py_rs.grid = chunk;
                     const int64_t py_piece = pyr::sub_piece(py_rs);
                     if (py_piece > 0) {
                         const int64_t py_a = a0;
@@ -22959,12 +22862,9 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                         a0 = q;   // no writer decodes any more: the rest of the read goes on below, as before
                     }
                 }
-                auto piece_now = [&]() -> int64_t {
-                    return strata::program::batch_read_piece(o.batch > 0, false, false, batch_on(), C, yield_chunks);
-                };
-                int64_t piece = piece_now();
-                if (piece <= 0) return prepare_piece(a0, b0, false) && run(a0, b0);
-                const bool itl_on = itl_eligible && !planned;
+                if (o.batch <= 0) return prepare_piece(a0, b0, false) && run(a0, b0);
+                const int64_t piece = chunk;
+                const bool itl_on = itl_eligible;
                 int64_t itl_pieces = 0, itl_min_seen = 0;
                 auto piece_for = [&]() -> int64_t {
                     return itl_on ? itl_cap_chunk(piece) : piece;
@@ -23191,7 +23091,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     int64_t max_single_pf = 0;
                     for (int i = 0; i < K; ++i)
                         max_single_pf = std::max<int64_t>(max_single_pf, (int64_t) cohort[(size_t) i].ids.size() - 1);
-                    bool co_ok = lend(kqp_coalesce_stacked ? total_pf_toks : max_single_pf, err, 0);
+                    bool co_ok = lend(kqp_coalesce_stacked ? total_pf_toks : max_single_pf, err);
                     if (co_ok) {
                         std::vector<CoReq> co_prot_reqs((size_t) K);
                         CoFollowers co_prot;
@@ -23530,10 +23430,33 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
-            bool shared_kv_oom_abort = false;
-            for (const int64_t to : cuts) {
-                if (to <= at) continue;
-                err.clear();
+            // Reserve extra scratch only for the suffixes that can share this
+            // prompt read. The lead request keeps its own token and cut limits.
+            auto prompt_scratch_rows = [&](int64_t at, int64_t to, bool co_read) {
+                int64_t scratch_rows = to - at;
+                const bool first_suffix = at == (std::max)(int64_t{0}, co_lcp_cut);
+                if (!co_read || !first_suffix || kvg.on || slot_kv_elastic || batch_df2 ||
+                    o.prefill_head_alias || peer.valid()) return scratch_rows;
+
+                for (const auto* req : strata::core::co_read_followers(co_set, bs, admit_slot)) {
+                    if (scratch_rows >= o.prefill_chunk) break;
+                    if (req->ids.size() <= 1) continue;
+                    const auto plan = strata::prefill::suffix_batch_pick_prefix(
+                        req->ids.data(), (int64_t) req->ids.size(), {}, ids.data(), n, at, batch_mtp);
+                    scratch_rows += resolved_policy.prefill.additional(o.prefill_chunk, scratch_rows,
+                                                                      req->ids.size(), plan.pos0);
+                }
+                return scratch_rows;
+            };
+
+            // A short segment can run through the verifier once the expert
+            // cache is whole. Longer reads borrow slots for Prefill instead.
+            struct PromptSegment {
+                bool use_windows;
+                int64_t read_to;
+                int64_t merge_at;
+            };
+            auto prepare_segment = [&](int64_t at, int64_t to) -> std::optional<PromptSegment> {
                 const bool sb_needs_part = strata::prefill::suffix_batch_enabled() && !co_set.empty() && !co_suffix_done &&
                                            admit_slot >= 0 && req_imgs.empty() && !(co_lcp_cut > 0 && to <= co_lcp_cut);
                 const bool win = !sb_needs_part && windows_ok(at, to);
@@ -23541,48 +23464,42 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     exit_if_gpu_fatal(err);
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     std::fflush(stdout);
-                    return 1;
+                    return std::nullopt;
                 }
-                // a read going on in a planned segment gets the loan it was read with (what is left would size
-                // another, and the loan decides which experts are read in place: bits)
-                const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
-                                              ? resume_plan.lend : 0;
-                // A cold set of independent prompts needs scratch for the combined slices.
-                // Keep the lead's token count, cut and state unchanged. The normal loan
-                // rules can shrink the request before packing if the cache cannot cover it.
-                int64_t scratch_rows = to - at;
-                if (sb_needs_part && !plan_lend && ((at == 0 && co_lcp_cut <= 0) ||
-                    (co_lcp_cut > 0 && at == co_lcp_cut)) && !kvg.on &&
-                    !slot_kv_elastic && !batch_df2 && !multi_gpu && stages.empty() &&
-                    !o.prefill_head_alias && !peer.valid()) {
-                    for (const auto* req : strata::core::co_read_followers(co_set, bs, admit_slot)) {
-                        const int64_t room = o.prefill_chunk - scratch_rows;
-                        if (room <= 0) break;
-                        if (req->ids.size() > 1) {
-                            const auto plan = strata::prefill::suffix_batch_pick_prefix(
-                                req->ids.data(), (int64_t)req->ids.size(), {}, ids.data(), n, at, batch_mtp);
-                            scratch_rows += resolved_policy.prefill.additional(o.prefill_chunk, scratch_rows,
-                                                                     req->ids.size(),plan.pos0);
-                        }
-                    }
+                if (win) {
+                    const int64_t merge = merge_from(at, to);
+                    return PromptSegment{true, merge >= 0 ? merge : to, merge};
                 }
-                if (!win && !lend(scratch_rows, err, plan_lend)) {
+                const int64_t rows = prompt_scratch_rows(at, to, sb_needs_part);
+                if (!lend(rows, err)) {
                     exit_if_gpu_fatal(err);
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     std::fflush(stdout);
-                    return 1;
+                    return std::nullopt;
                 }
-                if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
-                const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
+                return PromptSegment{false, to, -1};
+            };
+
+            // Read up to each checkpoint boundary. A merged tail stays in
+            // the first decode window and must not be consumed twice.
+            bool shared_kv_oom_abort = false;
+            for (const int64_t to : cuts) {
+                if (to <= at) continue;
+                err.clear();
+                const auto segment = prepare_segment(at, to);
+                if (!segment) return 1;
+                merge_at = segment->merge_at;
                 const auto tsp = Clock::now();
-                pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
-                const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                pp_exact = false;
+                const bool sp_ok = segment->read_to <= at ||
+                    (segment->use_windows ? read_windows(at, segment->read_to, err)
+                                          : read_part(at, segment->read_to, err));
                 if (sp_ok) pp_exact = true;
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
-                    (win ? req_times.windows_ms : req_times.read_ms) += ms;
-                    std::fprintf(stderr, "strata trace: read %lld tokens (%s) in %.1f ms\n", (long long) (read_to - at),
-                                 win ? "windows" : "batched", ms);
+                    (segment->use_windows ? req_times.windows_ms : req_times.read_ms) += ms;
+                    std::fprintf(stderr, "strata trace: read %lld tokens (%s) in %.1f ms\n", (long long) (segment->read_to - at),
+                                 segment->use_windows ? "windows" : "batched", ms);
                     if (merge_at >= 0)
                         std::fprintf(stderr, "strata trace: the first window takes the last %lld prompt tokens\n",
                                      (long long) (n - merge_at));
