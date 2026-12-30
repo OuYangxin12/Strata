@@ -196,7 +196,6 @@ using DraftReady = DraftControl::Readiness;
 #include <signal.h>
 #include <unistd.h>
 #endif
-#include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -530,16 +529,6 @@ const bool crash_bt_installed = [] {
 }  // namespace
 #endif
 
-// STRATA_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
-// loop is dropped without draining the groups first.  A pipelined read never gives way (batch_read_piece), so the
-// BYIELD is for a read that has ended, and the drain (and the refill after it) did nothing for it
-bool pipe_byield_nodrain_env() {
-    static const bool on = [] {
-        const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPE_BYIELD_NODRAIN");
-        return v && v[0] != '0';
-    }();
-    return on;
-}
 // STRATA_ADMIT_MERGE_FIRST=1 (read once; off by default): a batch admission reads the last prompt tokens of its last
 // windowed part (up to a window's max_t, the last prompt token included) and its first token in ONE window instead of
 // the part's last windows and a window of the last token alone.  A row computes what it computes in any window while
@@ -11299,21 +11288,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         : nullptr;
         if (why != nullptr) adapt_async_off(why);
     }
-    // STRATA_PIPE_ADAPT_EVERY (batch_groups.hpp; the rounds run in the pipelined loop below): said once here, with the
-    // other start-up lines, before READY
-    if (o.serve && o.batch > 0 && o.batch_groups > 1 && multi_gpu) {
-        const char* pae = ::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY");
-        const int every = strata::program::batch_groups::pipe_adapt_every(pae);
-        const char* off = o.adapt_every <= 0 || o.adapt_swaps <= 0 ? " - but the adaptive tier is off" : "";
-        if (strata::program::batch_groups::pipe_adapt_auto(pae))
-            std::fprintf(stderr, "strata batch: STRATA_PIPE_ADAPT_EVERY=auto: the pipelined groups run an adaptive-tier round "
-                                 "every %d to %d group windows, more often while the rounds find experts to move (the "
-                                 "pipeline empties for each)%s\n", strata::program::batch_groups::kPipeAdaptMin,
-                         strata::program::batch_groups::kPipeAdaptMax, off);
-        else if (every > 0)
-            std::fprintf(stderr, "strata batch: STRATA_PIPE_ADAPT_EVERY=%d: the pipelined groups run an adaptive-tier round "
-                                 "every %d group windows (the pipeline empties for it)%s\n", every, every, off);
-    }
     // fit_out_rule.hpp: what the serve scan knows when it picks its chunk, in ONE place: the scan below and the RAM copy's lend
     // region, which is sized before it, count the same tail
     auto fit_case = [&](int64_t chunk, bool small_path) -> strata::prefill::fit_out::ScanCase {
@@ -15804,18 +15778,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 }
             }
         }
-        // STRATA_SLOT_READ (opt-in, #5864, off until the two-card measurement: =1): the pipelined groups can read a
-        // conversation's next turn in the slot that holds it (the request path, below) where they draft - STRATA_PIPED_MTP
-        // with the deferred commit, whose windows leave an idle slot's state alone.  INFO says so (slot_read=1) and the
-        // server then asks for it.
-        const bool slot_read_cap = [&] {
-            const char* e = ::strata::program::RuntimeConfig::value("STRATA_SLOT_READ");
-            if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
-            // (the read restores and asks the slot's own MTP drafter: with STRATA_BATCH_DF2 there are none, slot_mtp is empty)
-            if (batch_df2 || slot_mtp.size() != (size_t) o.batch) return false;
-            if (!(o.batch > 0 && o.batch_groups > 1 && !stages.empty() && piped_mtp && ver.deferred_commit_on())) return false;
-            return (o.batch / o.batch_groups) * pm_slot_rows() <= batch_max_t();
-        }();
+        constexpr bool slot_read_cap = false;  // Slot-local prompt reads require multiple pipeline stages.
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;
@@ -16431,19 +16394,8 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             bool draft_ready = false;
             bool df2_skipped = false;      ///< STRATA_DF2_MAX_ACTIVE_SLOTS / STRATA_DF2_BATCH_AUTO: skipped DF2 taps while active > threshold
             std::array<float, strata::kernels::kVerifyMaxT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
-            int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
-            // STRATA_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
-            // match of lk_m), and the drafts its window in flight carries (w_n of them; w_lk: the lookup's, else the
-            // draft layer's)
-            int64_t lk_at = -1;
-            int lk_n = 0, lk_m = 0;
-            std::array<int32_t, strata::kernels::kVerifyNarrowT> lk_tok{};
-            int w_n = 0;
-            bool w_lk = false;
-            int64_t rounds = 0;            ///< its windows since the admission (the first has no round time)
-            Clock::time_point t_round;     ///< its last verdict
+            int n_drafts = 1;              ///< Draft tokens checked by the next batch window.
             Clock::time_point rtx30_last_pick{};  ///< STRATA_RTX30_Q4: last admitted decode window timestamp (oldest-ready fairness)
-            uint64_t caps = 0;             ///< Verifier::graphs_made() then (a round across a capture is not timed)
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
@@ -16457,8 +16409,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             uint64_t cached_tick = 0;      ///< monotonic LRU tick (set on activation and finish/cache)
-            bool commit_pending = false;   ///< pmtp: deferred batch_commit_rows queued on vk.stream() until pmtp_settle()
-            bool shared_kv_release_pending = false; ///< pmtp: release shared KV pages after pmtp_settle() syncs vk.stream()
             bool pad_ready = false;         ///< idle slot's sampler has been reset to plain greedy, with no bias
             bool pad_bias_free = false;     ///< verifier slot has no allocated logit bias; safe to reset on host
             bool co_pending = false;        ///< a co-read follower still waiting for its BGEN
@@ -16677,7 +16627,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
-        int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
         std::vector<double> bt_stage_wait0, bt_stage_pool0;
@@ -16882,15 +16831,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
         const bool bucket_graph = strata::core::kqp_parallel_bucket_graph() && self_commit_active && !multi_gpu && stages.empty();
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
-            if (in_lines.empty()) return false;
-            out = std::move(in_lines.front());
-            in_lines.pop_front();
-            return true;
-        };
-        auto try_next_line_wait = [&](std::string& out, int wait_ms) -> bool {
-            std::unique_lock<std::mutex> lk(in_mu);
-            if (in_lines.empty() && wait_ms > 0)
-                in_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return !in_lines.empty() || in_eof; });
             if (in_lines.empty()) return false;
             out = std::move(in_lines.front());
             in_lines.pop_front();
@@ -17620,7 +17560,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 const bool prot = ((int) b == skip_slot) ||
                                   (co_held((int) b) && strata::core::SharedKvAdmission::protect_follower(
                                       sl.cached_tick, reclaim_co_after, do_sync)) || sl.partial ||
-                                  (!do_sync && (sl.commit_pending || sl.shared_kv_release_pending)) ||
                                   (extra_protect && extra_protect((int) b));
                 cands.push_back({(int) b, sl.active, sl.cached, prot, sl.cached_tick, hp, 0, 0});
             }
@@ -17684,8 +17623,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 sl.cached = false;
                 sl.co_pending = false;
                 sl.partial = false;
-                sl.commit_pending = false;
-                sl.shared_kv_release_pending = false;
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                 sl.checks.clear();
@@ -18147,8 +18084,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         vsl.active = false;
                         vsl.cached = false;
                         vsl.partial = false;
-                        vsl.commit_pending = false;
-                        vsl.shared_kv_release_pending = false;
                         if (ckpt_pool.on())
                             for (ConvCheckpoint& c : vsl.checks) ckpt_pool.give(std::move(c));
                         vsl.checks.clear();
@@ -18524,8 +18459,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 vsl.active = false;
                 vsl.cached = false;
                 vsl.partial = false;
-                vsl.commit_pending = false;
-                vsl.shared_kv_release_pending = false;
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : vsl.checks) ckpt_pool.give(std::move(c));
                 vsl.checks.clear();
@@ -19196,1424 +19129,28 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             }
             return true;
         };
-        // ---- --batch-groups: the slot groups pipelined through the stages (--batch-groups G > 1 with a layer split)
-        const int n_pipe = (int) stages.size() + 1;
-        const bool piped = o.batch > 0 && o.batch_groups > 1 && n_pipe > 1;
-        strata::core::StageInFlightSampler stage_in_flight(n_pipe, piped && batch_telemetry_enabled);
-        const int GS = piped ? o.batch / o.batch_groups : o.batch;
-        // STRATA_PIPED_MTP: the pipelined groups draft too - a group's window carries each of its slots' rows (the slot's
-        // token and that slot's own proposals), so any number of slots per group drafts - and every stage saves the rows
-        // their commit replays
-        const int pmtp_rows_per_slot = pm_slot_rows();             // the slot's token + its drafts
-        const int pmtp_rows_per_group = GS * pmtp_rows_per_slot;    // the group's slots
-        // ... and the rows the group's window holds: more than its slots' drafts need with STRATA_SLOT_READ_WIDE
-        const int pmtp_group_cap = std::max(pmtp_rows_per_group, piped ? pm_group_rows() : 0);
-        const bool pmtp = piped && piped_mtp && ver.deferred_commit_on() &&
-                          pmtp_group_cap <= batch_max_t();
-        if (piped && batch_mtp && !pmtp)   // #1413: said, not silent
-            std::fprintf(stderr,
-                         "strata generate: WARNING: --batch-groups %d runs the pipelined path, which builds one row per slot: "
-                         "--batch-mtp's per-slot MTP drafts do not run there (their drafters still hold VRAM, about 0.9 GB per "
-                         "slot). Drop --batch-mtp, or use --batch-groups 1.\n", o.batch_groups);
-        // STRATA_SLOT_READ: the read of a conversation's next turn in the slot that holds it (the request path, below).
-        // STRATA_SLOT_READ_MAX: the most new tokens such a read takes, default 1024.  A slot's window reads a few rows
-        // at a decode row's cost (2x RTX 3090, 178K-token conversations: 105-155 tokens/s a slot), where the prompt
-        // path reads a long turn in chunks (475 tokens in 1.3 s there, and faster the longer it is) - but only with
-        // every slot stopped, after two copies of the conversation's K/V.  So a turn up to about a thousand tokens
-        // is read where it is, and a longer one takes the prompt path.  (A lower limit for a turn that arrives while
-        // no other slot decodes - nothing would stop for the prompt path then - was measured and lost: the next
-        // request's read waited behind that admission instead of running beside it, -11% in total tokens/s for two
-        // conversations that send their turns together, and the first token came no sooner.)
-        const bool slot_read = pmtp && slot_read_cap;
-        const int64_t slot_read_max = [] {
-            const char* e = ::strata::program::RuntimeConfig::value("STRATA_SLOT_READ_MAX");
-            return e != nullptr && e[0] != '\0' ? std::max<int64_t>(1, (int64_t) std::atoll(e)) : (int64_t) 1024;
-        }();
-        const bool slot_read_wide = slot_read && pm_read_wide && pmtp_group_cap > pmtp_rows_per_slot;
-        // STRATA_SLOT_READ_AHEAD (opt-in, #5868, with STRATA_SLOT_READ and STRATA_SLOT_READ_WIDE; unset or =0: off; the PR
-        // had it on with the wide read): a slot that reads its turn alone in its group
-        // while another group stands idle sends its next whole window through that group's rows before its last one
-        // has passed the stages.  A decode window waits for its verdict; prompt rows are known and all kept, so each
-        // stage commits such a window as it launches it and the slot's state there is the next window's start.  A
-        // slot that reads alone otherwise has one window in the pipeline and every stage idle half the time.
-        const bool slot_read_ahead = slot_read_wide && strata::program::batch_groups::switch_on(::strata::program::RuntimeConfig::value("STRATA_SLOT_READ_AHEAD"));
-        if (slot_read)
-            std::fprintf(stderr, "strata generate: STRATA_SLOT_READ: an idle slot reads the next turn of the conversation it "
-                                 "holds in its own windows, %d tokens a window%s, beside the other slots (turns of up to %lld "
-                                 "new tokens, where the server asks: slot_read=1)\n", pmtp_rows_per_slot,
-                         slot_read_wide ? (" and " + std::to_string(pmtp_group_cap) + " while it is the only slot of its group "
-                                           "that runs (STRATA_SLOT_READ_WIDE)" +
-                                           (slot_read_ahead ? ", a window ahead through a group that stands idle "
-                                                              "(STRATA_SLOT_READ_AHEAD)" : "")).c_str() : "",
-                         (long long) slot_read_max);
-        if (GS > strata::kernels::kVerifyMaxT && !batch_mtp &&
-            !((strata::core::halo_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch()) && !piped &&
+        // Single-device batches advance one verifier window at a time.
+        if (o.batch > strata::kernels::kVerifyMaxT && !batch_mtp &&
+            !((strata::core::halo_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch()) &&
               o.batch <= (int) strata::kernels::kBatchMaxSlots) &&
-            !(strata::program::batch_window_planner::planner_enabled() && !piped && stages.empty() &&
-              o.batch <= (int) strata::kernels::kBatchMaxSlots)) {   // (slots_in_windows keeps it so: a group's window is
-            // PGroup's rows, and the serial windows reach only the first kVerifyMaxT slots)
+            !(strata::program::batch_window_planner::planner_enabled() &&
+              o.batch <= (int) strata::kernels::kBatchMaxSlots)) {
             std::fprintf(stderr, "strata generate: --batch %d in %d group%s: more than %d rows per window\n",
                          o.batch, std::max(o.batch_groups, 1), o.batch_groups > 1 ? "s" : "",
                          (int) strata::kernels::kVerifyMaxT);
             return 1;
         }
-        struct PGroup {
-            bool inflight = false;
-            int stage = 0;                  ///< the stage it runs on or waits for
-            int32_t tok[strata::kernels::kVerifyMaxT] = {};
-            int64_t pos[strata::kernels::kVerifyMaxT] = {};
-            int64_t since = 0;              ///< tick it started waiting (fairness)
-            int S = 0;                      ///< slots in its window: up to its last active one (idle ones cost rows)
-            int active = 0;                  ///< live slots at launch; S can also include idle padding rows
-            bool fixed = false;             ///< padded fixed-layout window
-            bool compact = false;           ///< explicit slot IDs instead of a contiguous padded group
-            Clock::time_point started;       ///< the group window's first stage launch
-            // STRATA_PIPED_MTP (pmtp): S counts ROWS - each of the group's slots' token, then that slot's proposals - at
-            // hand-off rows [hbase, hbase + S).  forced: prompt rows only (STRATA_SLOT_READ_AHEAD), committed by every
-            // stage as it launches them; such a window may carry another group's slot (rows[] says whose rows they are)
-            int rows[strata::kernels::kVerifyMaxT] = {};
-            int hbase = 0;
-            bool forced = false;
-        };
-        std::vector<PGroup> pg((size_t) (piped ? o.batch_groups : 0));
-        std::vector<int> stage_group((size_t) n_pipe, -1);
-        int64_t pipe_tick = 0, rr = 0;
-        bool pipe_skv_drain = false;
-        int64_t pipe_skv_need = 0;
-        int pipe_skv_blocked = -1;  // stage-zero window whose admission failed
-        bool pipe_skv_uploads = false;  // a later row failed after earlier page-table uploads
-        auto pipe_inflight = [&] { for (const PGroup& x : pg) if (x.inflight) return true; return false; };
-        auto pipe_stages_busy = [&] { for (int s = 0; s < n_pipe; ++s) if (stage_group[(size_t) s] >= 0) return true; return false; };
-        auto pipe_slot_in_inflight_group = [&](int b) -> bool {
-            for (int gi = 0; gi < (int) pg.size(); ++gi) {
-                const PGroup& G = pg[(size_t) gi];
-                if (!G.inflight) continue;
-                for (int t = 0; t < G.S; ++t) if (G.rows[t] == b) return true;
-            }
-            return false;
-        };
-        auto group_active = [&](int gi) {
-            for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) return true;
-            return false;
-        };
-        // STRATA_TRACE: the drain before the line in hand (an admission's first phase), and when the first rows came
-        // after a batch admission (the pipeline's refill after BADM) or after a drain for another line (drain + refill)
-        double line_drain_ms = 0.0, adm_drain_ms = 0.0;
-        const char* rows_wait = nullptr;   // what the next rows are timed from (rows_wait_t)
-        Clock::time_point rows_wait_t{};
-        // STRATA_PIPED_CONCURRENT (read_part): while a prompt is read on a thread of its own, the slots' doorbells are
-        // served on another (conc_serving); between windows that thread waits on bell_cv and a launch wakes it (a
-        // timed sleep is a whole timer tick on Windows, up to 15.6 ms, and the window's first layer would wait for it)
-        bool conc_serving = false;
-        std::mutex bell_mu;
-        std::condition_variable bell_cv;
-        std::atomic<bool> bell_waiting{false};
-        // STRATA_PIPED_MTP: a slot whose next proposals are drafting (its chain in flight on the drafter's stream), and
-        // per slot the event after the copy of its rows on the last stage's stream, which the chain waits for
-        std::vector<char> pm_drafting(bs.size(), 0);
-        std::vector<int> pm_all_kept(bs.size(), 0);   // (STRATA_SLOT_READ_AHEAD: a forced window's rows per slot, for its commits)
-        std::vector<cudaEvent_t> pm_copied(pmtp ? bs.size() : 0, nullptr);
-        if (pmtp) {
-            const strata::core::OnDevice on_last(stage_verifier(n_pipe - 1).device());
-            for (cudaEvent_t& e : pm_copied)
-                if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: STRATA_PIPED_MTP: event creation failed\n");
-                    return 1;
-                }
-        }
-        // the chain of slot b has landed: its proposals are the slot's next drafts (1), still drafting (0), or an error (-1)
-        auto pmtp_poll_draft = [&](int b, bool wait) -> int {
-            if (!pm_drafting[(size_t) b]) return 1;
-            for (;;) {
-                const int r = slot_mtp[(size_t) b]->chain_poll(err);
-                if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
-                if (r == 1) break;
-                if (!wait) return 0;
-            }
-            pm_drafting[(size_t) b] = 0;
-            // the first proposal always; another while the draft layer was at least --spec-min-p sure of the one before
-            // (the solo path's rule, MtpDrafter::draft)
-            BSlot& sl = bs[(size_t) b];
-            const int32_t* tok = slot_mtp[(size_t) b]->chain_tok();
-            const float* prob = slot_mtp[(size_t) b]->chain_prob();
-            sl.n_drafts = 1;
-            sl.draft[0] = tok[0];
-            while (sl.n_drafts < pm_drafts && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
-                sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
-                ++sl.n_drafts;
-            }
-            sl.draft_ready = true;
-            return 1;
-        };
-        // STRATA_PIPED_LOOKUP: every slot's prompt lookup (its history is the slot's tokens and the token its next window
-        // feeds), and the policy that takes a lookup window only where it expects more tokens a millisecond than the
-        // draft layer's (DraftPolicy: one for all the slots, learned over the process as the solo path's is)
-        const bool plk = pmtp && pm_lookup;
-        std::vector<strata::spec::SuffixDrafter> slot_sfx;
-        if (plk) {
-            slot_sfx.reserve(bs.size());
-            for (size_t b = 0; b < bs.size(); ++b) {
-                slot_sfx.emplace_back(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
-                slot_sfx.back().configure_from_env();
-                if (shadow_codec.encode != nullptr) slot_sfx.back().set_shadow_codec(shadow_codec);
-            }
-            std::fprintf(stderr, "strata generate: STRATA_PIPED_LOOKUP: a slot's window in the pipelined groups takes up to %d "
-                                 "rows, the prompt lookup's drafts where they promise more than the draft layer's\n",
-                         pmtp_rows_per_slot);
-        }
-        strata::spec::DraftPolicy bpolicy(std::max(2, pmtp_rows_per_slot));
-        bpolicy.set_robust(true);   // (a round that waited for something else counts little, it does not price a size out)
-        int64_t bt_lk_windows = 0, bt_lk_drafts = 0, bt_lk_ok = 0;
-        // STRATA_SLOT_READ: prompt rows the slots read themselves, turns read, windows sent ahead through an idle group
-        int64_t bt_rd_rows = 0, bt_rd_turns = 0, bt_rd_ahead = 0;
-        int rd_ck_pending = 0;                      // ... and slots whose read stands at its turn boundary (rd_ck_due)
-        // The drafts of slot b's next window (sl.w_n, sl.w_lk).  1: decided; 0: its chain is still drafting and the
-        // lookup has nothing better, so another group goes first; -1: an error.
-        auto pmtp_plan = [&](int b) -> int {
-            BSlot& sl = bs[(size_t) b];
-            if (!sl.active) return 1;
-            if (sl.rd_on) {
-                // STRATA_SLOT_READ: prompt rows, as many as the slot's rows hold - up to the turn boundary whose
-                // checkpoint is still to take (a window ends there), and with a penalty the last prompt token alone
-                // (its row draws the reply's first token: the rows before it must not join its penalty window, #4590)
-                if (pmtp_poll_draft(b, false) < 0) return -1;   // (the catch-up behind its last window: collected, not used)
-                // (STRATA_SLOT_READ_AHEAD: its next window starts behind the rows of its read that are in flight)
-                const int64_t p1 = sl.p + sl.fly;
-                const int64_t left = (int64_t) sl.rd.size() - (int64_t) sl.rd_at - sl.fly;
-                // nothing to start while windows in flight hold every row, end at the turn boundary whose checkpoint is
-                // still to take, or it was stopped (what is in flight lands first)
-                if (sl.fly > 0 && (left < 0 || sl.stop || (sl.rd_ck >= 0 && p1 >= sl.rd_ck))) return 0;
-                // (cap: the rows a window may hold for this slot, its first one included)
-                auto rd_rows = [&](int cap) -> int {
-                    int64_t f = std::min<int64_t>((int64_t) cap - 1, std::min<int64_t>(left, (int64_t) o.max_context - p1 - 2));
-                    if (sl.pen_n > 0) f = std::min<int64_t>(f, left - 1);
-                    if (sl.rd_ck > p1) f = std::min<int64_t>(f, sl.rd_ck - p1 - 1);
-                    return (int) std::max<int64_t>(0, f);
-                };
-                sl.w_rd = sl.stop ? 0 : rd_rows(pmtp_rows_per_slot);
-                // STRATA_SLOT_READ_WIDE: what it adds where the group's other slots leave rows (the launch gives them out)
-                sl.w_rd_x = sl.stop || !slot_read_wide ? 0 : rd_rows(pmtp_group_cap) - sl.w_rd;
-                sl.w_lk = false;
-                sl.w_n = 0;
-                return 1;
-            }
-            const int dr = pmtp_poll_draft(b, false);
-            if (dr < 0) return -1;
-            const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
-                pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
-            const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
-            if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
-                sl.lk_at = sl.p;
-                sl.lk_n = room > 0 ? slot_sfx[(size_t) b].propose(pmtp_rows_per_slot - 1, sl.lk_tok.data()) : 0;
-                sl.lk_m = slot_sfx[(size_t) b].last_match();
-            }
-            const int k = plk ? std::min(sl.lk_n, room) : 0;
-            if (k > 0) {
-                // against the draft layer's window: the one in hand, or - its chain still running - the one it usually has
-                const strata::spec::DraftPolicy::Pick pk =
-                    bpolicy.choose(dr == 1 ? 1 + nd : std::min(1 + pm_drafts, 1 + room), k, sl.lk_m);
-                if (pk.lookup && pk.t >= 2) {
-                    sl.w_lk = true;
-                    sl.w_n = std::min(k, pk.t - 1);
-                    return 1;
-                }
-            }
-            if (dr == 0) return 0;
-            sl.w_lk = false;
-            sl.w_n = nd;
-            return 1;
-        };
-        // STRATA_SLOT_READ: the checkpoint of the turn boundary a slot's own read has reached (pump calls it with the
-        // pipeline empty and the commits behind the slot's last window done: its sessions hold exactly sl.ids on every
-        // stage).  It replaces the slot's older checkpoints, as an admission's does: the conversation's next turn -
-        // rendered again without this reply's thinking - continues from here.  A save that fails is said and the slot
-        // goes on without it (the turn after it reads more).
-        auto slot_checkpoint = [&](int b) {
-            BSlot& sl = bs[(size_t) b];
-            const Clock::time_point t0 = Clock::now();
-            ConvCheckpoint c = ckpt_pool.take();   // (STRATA_CKPT_POOL: a dropped checkpoint's vectors, their pages in)
-            pool_topup();
-            c.ids = sl.ids;
-            c.imgs.clear();
-            c.pinned = false;
-            c.plan = {};
-            c.stage_parts.resize(stages.size());
-            for (ConvCheckpoint& part : c.stage_parts) part.ids = c.ids;
-            bool ok = true;
-            for (size_t k = 0; k < bslot_ss.size() && ok; ++k) {
-                const strata::core::OnDevice on_k(k == 0 ? -1 : stages[k - 1]->dev);
-                ok = cudaDeviceSynchronize() == cudaSuccess &&
-                     checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) b], g);
-            }
-            if (!ok) {
-                std::fprintf(stderr, "strata batch: slot %d: the checkpoint at its turn boundary (%zu tokens) was not saved; "
-                                     "its next turn reads from its last one\n", b, sl.ids.size());
-                (void) cudaGetLastError();
-                return;
-            }
-            c.used = ++check_clock;
-            if (ckpt_pool.on())
-                for (ConvCheckpoint& old : sl.checks) ckpt_pool.give(std::move(old));
-            sl.checks.clear();
-            sl.checks.push_back(std::move(c));
-            if (trace)
-                std::fprintf(stderr, "strata trace: slot %d: checkpoint at %zu (its own read) in %.1f ms\n", b, sl.ids.size(),
-                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-        };
-        // STRATA_PIPED_MTP: the last stage has picked for group gi's window (its slot's token and G.S - 1 proposals).
-        // Judge the proposals, queue every stage's commit of the kept rows (each stage runs it before that group's next
-        // window there: the same stream), emit them, and start drafting the next proposals.
-        auto pmtp_verdict = [&](PGroup& G, strata::core::Verifier& vk, const int32_t* outb) -> bool {
-            auto is_eos = [&](int32_t y) {
-                return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-            };
-            // each slot of the group owns a contiguous block of the window's rows: its token, then its own proposals
-            // (rd: prompt rows of a slot reading its turn; ended: the slot's request ended with this window; nx: the
-            // token after a read block's last row)
-            struct Blk { int b = 0, f = 0, n = 0, keep = 1; bool rd = false, ended = false; int32_t nx = 0; };
-            std::vector<Blk> blks;
-            std::vector<int> keep(bs.size(), 1);
-            for (int t = 0; t < G.S;) {
-                const int b = G.rows[t];
-                const int f = t;
-                while (t < G.S && G.rows[t] == b) ++t;
-                BSlot& sl = bs[(size_t) b];
-                // proposal j stands when the target picked it after the row before it (and every earlier one stood); the
-                // group was started only with proposals there is room to emit
-                Blk blk;
-                blk.b = b;
-                blk.f = f;
-                blk.n = t - f;
-                // (STRATA_SLOT_READ: a slot still reading its turn holds prompt rows - all kept, none a proposal)
-                blk.rd = sl.rd_on;
-                if (blk.rd) blk.keep = blk.n;
-                while (!blk.rd && blk.keep < blk.n && !sl.stop && outb[f + blk.keep - 1] == G.tok[f + blk.keep] &&
-                       !is_eos(outb[f + blk.keep - 1]))
-                    ++blk.keep;
-                keep[(size_t) b] = blk.keep;
-                if (!blk.rd) {
-                    bt_accepted += blk.keep - 1;
-                    bt_tokens += blk.n - 1;   // (proposals checked)
-                    sl.drafts_off += blk.n - 1;   // #5890: the slot's own counters, for its BDONE
-                    sl.drafts_acc += blk.keep - 1;
-                }
-                if (plk && !blk.rd) {
-                    // The policy's sample: the window's size and what it kept, in the slot's time since its last verdict
-                    // (what a window of that size costs the conversation, the other group's turn included).  Not timed:
-                    // the first round after an admission, a round in which a graph was captured (a batch layout's first
-                    // use is tens of milliseconds that would price its size out), and one the pipeline stood still in
-                    // (a prompt read beside the slots).
-                    const Clock::time_point now = Clock::now();
-                    const uint64_t caps = strata::core::Verifier::graphs_made();
-                    const double ms = std::chrono::duration<double, std::milli>(now - sl.t_round).count();
-                    if (sl.rounds > 0)
-                        bpolicy.observe(sl.w_lk, blk.n, blk.keep - 1, sl.w_lk ? sl.lk_m : 0,
-                                        caps == sl.caps && ms < 150.0 ? ms : 0.0);
-                    ++sl.rounds;
-                    sl.t_round = now;
-                    sl.caps = caps;
-                    if (sl.w_lk) { ++bt_lk_windows; bt_lk_drafts += blk.n - 1; bt_lk_ok += blk.keep - 1; }
-                }
-                blks.push_back(blk);
-            }
-            // The rows each slot's drafter catches up on - the last stage's final residuals - are copied on THAT stage's
-            // stream, so its next window, which rewrites them, runs after the copy; and before the commits are queued
-            // there, so the drafters' chains (below) wait for the copy only, not for the stage's commit.
-            const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-            for (const Blk& blk : blks) {
-                // (a lookup window may have started before the chain behind the window before it had landed; it has by
-                // now, and it is collected before the rows it read are written again)
-                if (pmtp_poll_draft(blk.b, true) < 0) return false;
-                const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
-                const float* src = vk.final_R_all() + (size_t) blk.f * stride;
-                if (cudaMemcpyAsync(slot_mtp_rows[(size_t) blk.b].get(), src, (size_t) blk.n * stride * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, vk.stream()) != cudaSuccess ||
-                    cudaEventRecord(pm_copied[(size_t) blk.b], vk.stream()) != cudaSuccess) {
-                    std::printf("ERR batch MTP slot %d: the copy of its rows did not start\n", blk.b);
-                    return false;
-                }
-            }
-            // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
-            for (int k = 0; k < n_pipe && !G.forced; ++k)
-                if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
-                    std::printf("ERR %s\n", err.c_str());
-                    return false;
-                }
-            for (const Blk& blk : blks) bs[(size_t) blk.b].commit_pending = true;
-            // #879: a row with non-finite logits: the slot that owns it ends, nothing of it is emitted
-            for (int t = 0; t < G.S; ++t)
-                if (vk.nonfinite_in(t)) {
-                    const int b = G.rows[t];
-                    BSlot& sl = bs[(size_t) b];
-                    if (G.forced && !sl.active) continue;   // (a window of its read still in flight when it ended)
-                    std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends (BDONE "
-                                         "nonfinite) and the next request reads its prompt from token 0\n", b, (long long) sl.p);
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
-                    sl.active = false;
-                    sl.fly = 0;
-                    sl.cached = false;
-                    sl.draft_ready = false;
-                    sl.checks.clear();
-                    // Deferred until pmtp_settle() syncs vk.stream() so async batch_commit_rows cannot UAF released pages.
-                    sl.shared_kv_release_pending = true;
-                    nan_flush = true;
-                }
-            for (Blk& blk : blks) {
-                BSlot& sl = bs[(size_t) blk.b];
-                if (!sl.active) continue;   // it ended above (non-finite logits) or before this window
-                auto ends = [&](const char* fin) {
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    char rd_txt[40] = "";   // (STRATA_SLOT_READ: what the slot's own read of the turn took)
-                    if (sl.rd_ms > 0.0) std::snprintf(rd_txt, sizeof rd_txt, " read=%.1f", sl.rd_ms);
-                    std::printf("BDONE %d %lld %s %.1f%s%s\n", blk.b, (long long) sl.produced, fin, ms, rd_txt, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
-                    sl.active = false;
-                    sl.draft_ready = false;
-                    // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
-                    // (pmtp_settle, before anything reads the slot's sessions)
-                    sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                    if (sl.cached) sl.cached_tick = ++slot_cache_clock;
-                    else sl.shared_kv_release_pending = true;
-                    blk.ended = true;
-                };
-                if (blk.rd) {
-                    // STRATA_SLOT_READ: prompt rows.  They are the slot's now; its next window feeds the next prompt
-                    // token or, the turn read, the token its last row picked - the reply's first.
-                    for (int j = 0; j < blk.keep; ++j) sl.ids.push_back(G.tok[blk.f + j]);
-                    sl.p += blk.keep;
-                    sl.rd_at += (size_t) (blk.keep - 1);
-                    if (G.forced) sl.fly -= blk.keep;
-                    bt_rd_rows += blk.keep;
-                    ++sl.rd_w;
-                    if (sl.rd_ck >= 0 && sl.p == sl.rd_ck) {   // (taken by pump once the pipeline is empty: see there)
-                        sl.rd_ck_due = true;
-                        ++rd_ck_pending;
-                    }
-                    const bool more = sl.rd_at < sl.rd.size();
-                    const int32_t y = outb[blk.f + blk.keep - 1];
-                    blk.nx = more ? sl.rd[sl.rd_at] : y;
-                    if (more && sl.stop && sl.fly == 0) {   // stopped while it read: what it read stays the slot's
-                        sl.rd_on = false;
-                        ends("cancel");
-                        continue;
-                    }
-                    if (more) {
-                        sl.x = sl.rd[sl.rd_at++];
-                        continue;
-                    }
-                    sl.rd_on = false;
-                    std::vector<int32_t>().swap(sl.rd);
-                    const Clock::time_point now = Clock::now();
-                    sl.rd_ms = std::max(0.1, std::chrono::duration<double, std::milli>(now - sl.rd_t0).count());
-                    ++bt_rd_turns;
-                    std::fprintf(stderr, "strata batch: slot %d read the %lld new tokens of its conversation's turn in its own "
-                                         "windows in %.0f ms (%.1f tok/s, %lld windows); it holds %zu\n", blk.b,
-                                 (long long) sl.rd_n, sl.rd_ms, 1000.0 * (double) sl.rd_n / sl.rd_ms, (long long) sl.rd_w,
-                                 sl.ids.size());
-                    sl.t0 = now;   // (BDONE's time is the reply's, as after an admission)
-                    sl.t_round = now;
-                    sl.caps = strata::core::Verifier::graphs_made();
-                    std::printf("BT %d %d\n", blk.b, (int) y);
-                    ++sl.produced;
-                    ++bt_rows;
-                    ++pipe_rows;
-                    const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : sl.p + 1 > o.max_context ? "length" : nullptr;
-                    if (fin != nullptr) {
-                        ends(fin);
-                        continue;
-                    }
-                    sl.x = y;
-                    if (plk) slot_sfx[(size_t) blk.b].append(y);
-                    continue;
-                }
-                if (plk && sl.w_lk && blk.n > 1) {
-                    slot_sfx[(size_t) blk.b].observe(blk.n - 1, blk.keep - 1);
-                }
-                for (int j = 0; j < blk.keep; ++j) {
-                    const int32_t y = outb[blk.f + j];
-                    std::printf("BT %d %d\n", blk.b, (int) y);
-                    ++sl.produced;
-                    ++bt_rows;
-                    ++pipe_rows;
-                    strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
-                    const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
-                    sl.ids.push_back(G.tok[blk.f + j]);
-                    if (fin != nullptr) {
-                        ends(fin);
-                        break;
-                    }
-                    sl.x = y;
-                    sl.p += 1;
-                    if (plk) slot_sfx[(size_t) blk.b].append(y);   // the lookup's history: the slot's tokens and its next one
-                }
-            }
-            // the next proposal: each slot's drafter catches up on ITS OWN rows of this window and drafts from the last
-            // kept one, as a chain on its own stream (pmtp_poll_draft collects it before the group's next window, unless
-            // the lookup drafts that window); the chain waits for the copy of its rows (above).
-            for (const Blk& blk : blks) {
-                BSlot& sl = bs[(size_t) blk.b];
-                // (it ended: no more drafts for it.  STRATA_SLOT_READ: its drafter still catches up on the rows this
-                // window kept, so the conversation's next turn - read in this slot - finds every cell of the draft
-                // layer's K/V; not at the context's end, where the chain's step would have no cell)
-                if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= o.max_context)) continue;
-                const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
-                sl.draft_ready = false;
-                // row t pairs with the token at the next position: the window's picks, or - prompt rows - the prompt's
-                int32_t nxt[strata::kernels::kVerifyMaxT] = {};
-                const int32_t* toks = outb + blk.f;
-                if (blk.rd) {
-                    for (int j = 0; j + 1 < blk.n; ++j) nxt[j] = G.tok[blk.f + j + 1];
-                    nxt[blk.n - 1] = blk.nx;
-                    toks = nxt;
-                }
-                const int n_out = sl.active && !sl.rd_on ? pm_drafts : 1;   // (proposals only for a window that drafts)
-                if (cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
-                    !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, toks, G.pos[blk.f], blk.keep - 1, nullptr, 0,
-                                                            n_out, 0, err)) {
-                    if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
-                        std::fprintf(stderr, "strata batch (pipelined): MTP slot %d chain skipped under MTP pool pressure (%s)\n",
-                                     blk.b, err.c_str());
-                        err.clear();
-                        sl.tainted = true;
-                        sl.draft_ready = false;
-                        continue;
-                    }
-                    std::printf("ERR batch MTP slot %d: %s\n", blk.b,
-                                err.empty() ? "the proposal's chain did not start" : err.c_str());
-                    return false;
-                }
-                pm_drafting[(size_t) blk.b] = 1;
-            }
-            return true;
-        };
-        // STRATA_PIPED_MTP: the commits queued after the verdicts have run on every stage, so whatever reads a slot's
-        // sessions next (an admission, a parked conversation, the solo path taking a slot back) sees its final state
-        auto pmtp_settle = [&]() -> bool {
-            if (!pmtp) return true;
-            for (int b = 0; b < (int) bs.size(); ++b)   // (a chain in flight would refuse the drafter's next use)
-                if (pmtp_poll_draft(b, true) < 0) return false;
-            for (int k = 0; k < n_pipe; ++k) {
-                strata::core::Verifier& vk = stage_verifier(k);
-                const strata::core::OnDevice on_k(vk.device());
-                if (cudaStreamSynchronize(vk.stream()) != cudaSuccess) {
-                    std::printf("ERR a pipelined commit failed on stage %d\n", k + 1);
-                    return false;
-                }
-            }
-            for (int b = 0; b < (int) bs.size(); ++b) {
-                bs[(size_t) b].commit_pending = false;
-                if (bs[(size_t) b].shared_kv_release_pending) {
-                    bs[(size_t) b].shared_kv_release_pending = false;
-                    release_slot_shared_kv(b);
-                }
-            }
-            return true;
-        };
-        // STRATA_PIPE_ADAPT_EVERY=N (opt-in; unset or 0: off, as before): the pipelined groups start no adaptive-tier round
-        // of their own (batch_step starts one every --adapt-every windows; pump below never does), so under steady parallel
-        // load the VRAM tier only moves when the slots go back to the solo path, and a fresh engine keeps its start-up
-        // profile for minutes.  With N > 0, after N group windows the pipeline starts no new group, lets the ones in flight
-        // finish, and runs one round there as batch_step runs it between serial windows (nothing in flight reads a cache
-        // slot; the swapped-in experts land before the next launch), then goes on.  Never while a prompt is read beside
-        // the slots (its loan of cache slots), nor with --adapt-async (its own ticks).
-        // (the rule: batch_groups.hpp pipe_adapt_every / pipe_adapt_due, tested in batch_groups_test)
-        // STRATA_PIPE_ADAPT_EVERY=auto: the interval follows the rounds (pipe_adapt_next): one that moved nearly all a
-        // round may move halves it, one that found little doubles it.  A fixed interval is either late when the text
-        // changes - a slot that starts quoting its prompt routes to experts the tier does not hold, and on 2x RTX 3090
-        // its windows then waited 3.7 + 1.0 ms a window for the CPU's experts on the first card alone - or empties the
-        // pipeline for nothing once the tier has caught up.
-        const bool pa_auto = strata::program::batch_groups::pipe_adapt_auto(::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY"));
-        int pipe_adapt_every = strata::program::batch_groups::pipe_adapt_every(::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY"));
-        int64_t pa_windows = 0, pa_last = 0, pa_rounds = 0, pa_swaps = 0;
-        double pa_ms = 0;
-        auto pa_due = [&] {
-            strata::program::batch_groups::PipeAdapt p;
-            p.every = pipe_adapt_every;
-            p.tier_on = !drive.d.usage.empty();
-            p.async_tier = (bool) ajob;
-            p.prompt_read = in_prompt_read;
-            p.swaps_pending = !pending.empty();
-            p.windows = pa_windows;
-            p.last = pa_last;
-            return strata::program::batch_groups::pipe_adapt_due(p);
-        };
-        // STRATA_P4_TIMING=1 / STRATA_P4_TRACE=PATH: where a pipelined window's time goes (pipe_probe.hpp; off: a branch)
-        strata::program::PipeProbe p4(n_pipe, pg.size());
-        // Deferred MTP verdicts use verifier-owned logits and queue commits, so only reorder
-        // the one-row-per-slot, immediately committed path. Keep default scheduling unchanged.
-        const char* launch_first_env = ::strata::program::RuntimeConfig::value("STRATA_PIPED_LAUNCH_FIRST");
-        const bool launch_first = launch_first_env && std::strcmp(launch_first_env, "1") == 0 && !pmtp;
-        if (launch_first_env && std::strcmp(launch_first_env, "1") == 0 && pmtp)
-            std::fprintf(stderr, "strata generate: STRATA_PIPED_LAUNCH_FIRST is unavailable with piped MTP\n");
-        // one turn: serve every running stage, hand finished groups on, start what can start
-        auto pump = [&](bool may_start) -> bool {
-            ++pipe_tick;
-            // Bias cleanup can synchronize, so never do it while the pipeline or a concurrent prompt is running.
-            if (fixed_graph && !batch_mtp && !batch_df2 && !pipe_inflight() && !in_prompt_read && !conc_serving) {
-                for (size_t b = 0; b < bs.size(); ++b) {
-                    const BSlot& sl = bs[b];
-                    if (!sl.active && !sl.cached && !sl.partial && !sl.pad_ready &&
-                        !strata::program::batch_direct_slot::slot_protected_from_pad(
-                            batch_direct_slot, (int) b, direct_slot, false))
-                        if (!prepare_pad((int) b)) return false;
-                }
-            }
-            const strata::program::PipeProbe::PumpScope p4_scope(p4);
-            if (p4.timing()) {
-                int nb = 0, nf = 0;
-                for (int k = 0; k < n_pipe; ++k) if (stage_group[(size_t) k] >= 0) ++nb;
-                for (const PGroup& x : pg) if (x.inflight) ++nf;
-                p4.busy(nb, nf);
-                // a stage free with no group waiting at it = starved by the stage before, else it was only idle a moment
-                for (int k = 1; k < n_pipe; ++k) {
-                    if (stage_group[(size_t) k] >= 0) continue;
-                    bool ready = false;
-                    for (size_t g2 = 0; g2 < pg.size() && !ready; ++g2) ready = pg[g2].inflight && pg[g2].stage == k;
-                    p4.free_stage(k, ready);
-                }
-            }
-            if (bt_windows == 0 && !pipe_inflight()) {
-                bt_start = Clock::now();
-                p4.span_start(bt_start);
-                bt_wait0 = ver.ms_wait; bt_pool0 = ver.ms_pool;
-                bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
-                if (pc.on()) pc.begin(pc_ex(), (int) g.n_layers);
-            }
-            int done_g = -1;
-            std::array<int32_t, strata::kernels::kVerifyMaxT> done_out{};
-            std::array<bool, strata::kernels::kVerifyMaxT> done_nonfinite{};
-            auto finish_group = [&](int gi, bool deferred) -> bool {
-                PGroup& G = pg[(size_t) gi];
-                strata::core::Verifier& vk = stage_verifier(n_pipe - 1);
-                // the last stage: the group's picks
-                const int32_t* outb = deferred ? done_out.data() : vk.batch_out();
-                if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
-                const strata::program::PipeProbe::VerdictScope p4_verdict(p4);
-                for (int t = 0; t < G.S && !pmtp; ++t) {
-                    const int b = G.rows[t];
-                    BSlot& sl = bs[(size_t) b];
-                    if (!sl.active) continue;
-                    if (deferred ? done_nonfinite[(size_t) t] : vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
-                        std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it "
-                                             "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
-                                     b, (long long) sl.p);
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
-                        sl.active = false;
-                        sl.cached = false;
-                        sl.checks.clear();
-                        sl.draft_ready = false;
-                        sl.n_drafts = 0;
-                        release_slot_shared_kv(b);
-                        nan_flush = true;
-                        continue;
-                    }
-                    const int32_t y = outb[t];
-                    std::printf("BT %d %d\n", b, (int) y);
-                    ++sl.produced;
-                    ++bt_rows;
-                    ++pipe_rows;
-                    strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
-                    const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                    const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
-                    sl.ids.push_back(sl.x);
-                    if (fin != nullptr) {
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
-                        sl.active = false;
-                        sl.draft_ready = false;
-                        sl.n_drafts = 0;
-                        // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
-                        // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
-                        // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                        if (sl.cached) sl.cached_tick = ++slot_cache_clock;
-                        prepare_finished_pad(b);
-                        if (!sl.cached) release_slot_shared_kv(b);
-                    } else {
-                        sl.x = y;
-                        sl.p += 1;
-                    }
-                }
-                std::fflush(stdout);
-                if (rows_wait != nullptr) {
-                    std::fprintf(stderr, "strata trace: first rows %.1f ms after %s\n",
-                                 std::chrono::duration<double, std::milli>(Clock::now() - rows_wait_t).count(), rows_wait);
-                    rows_wait = nullptr;
-                }
-                ++bt_windows;
-                ++co_windows;
-                ++pa_windows;
-                G.inflight = false;
-                report_batch_window(G.S, G.active, !pipe_inflight() && !batch_on(), G.started);
-                pc.window(G.S, G.active);
-                return true;
-            };
-            for (int k = 0; k < n_pipe; ++k) {
-                const int gi = stage_group[(size_t) k];
-                if (gi < 0) continue;
-                strata::core::Verifier& vk = stage_verifier(k);
-                const auto p4_p0 = p4.now();
-                const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
-                p4.polled(p4_p0);
-                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
-                if (r == 0) continue;
-                p4.done(k, gi);
-                if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
-                stage_group[(size_t) k] = -1;
-                PGroup& G = pg[(size_t) gi];
-                if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
-                if (launch_first && G.S <= strata::kernels::kVerifyMaxT) {
-                    // batch_launch reuses the last verifier's result buffers and row metadata.
-                    // Snapshot its completed verdict before launching a different group.
-                    done_g = gi;
-                    for (int t = 0; t < G.S; ++t) {
-                        done_out[(size_t) t] = vk.batch_out()[t];
-                        done_nonfinite[(size_t) t] = vk.nonfinite_in(t);
-                    }
-                    G.stage = -1;  // still inflight, but not waiting to relaunch
-                } else if (!finish_group(gi, false)) return false;
-            }
-            // Pipelined SharedKvArena helpers: compute exact per-stage page demand, drain outstanding
-            // pipeline stages before any synchronous eviction (avoiding host-GPU doorbell deadlocks),
-            // and handle active-slot exhaustion cleanly via BDONE length without terminating the engine.
-            // The same explicit row map drives reservations, launches and verdicts. Count a
-            // contiguous run once: two proposals can share a single physical page.
-            auto pipe_group_need_on_stage = [&](const PGroup& G, int s) -> int64_t {
-                if ((size_t) s >= bslot_ss.size() || bslot_ss[(size_t) s].empty()) return 0;
-                int64_t need = 0;
-                for (int t = 0; t < G.S;) {
-                    const int first = t, b = G.rows[t];
-                    while (t < G.S && G.rows[t] == b) ++t;
-                    need += std::max<int64_t>(0, strata::core::shared_kv_estimate_write_pages(
-                        *bslot_ss[(size_t) s][(size_t) b], G.pos[first], t - first));
-                }
-                return need;
-            };
-            auto pipe_end_slot_oom = [&](int victim, bool is_mtp = false) {
-                BSlot& vsl = bs[(size_t) victim];
-                const double vms = std::chrono::duration<double, std::milli>(Clock::now() - vsl.t0).count();
-                int n_act = 0;
-                for (const BSlot& s0 : bs) if (s0.active) ++n_act;
-                std::fprintf(stderr, "strata batch (pipelined): %s exhausted with %d active slot(s): "
-                                     "ending slot %d (%lld tokens generated) cleanly to free pages for surviving slots\n",
-                             is_mtp ? "mtp_shared_kv_pool" : "shared_kv_pool",
-                             n_act, victim, (long long) vsl.produced);
-                std::printf("BDONE %d %lld length %.1f%s\n", victim, (long long) vsl.produced, vms,
-                            strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
-                std::fflush(stdout);
-                if (vsl.rd_ck_due && rd_ck_pending > 0) --rd_ck_pending;
-                vsl.active = false;
-                vsl.cached = false;
-                vsl.partial = false;
-                vsl.draft_ready = false;
-                vsl.rd_on = false;
-                vsl.rd.clear();
-                vsl.rd_ck_due = false;
-                vsl.rd_ck = -1;
-                vsl.fly = 0;
-                vsl.commit_pending = false;
-                vsl.shared_kv_release_pending = false;
-                if (ckpt_pool.on())
-                    for (ConvCheckpoint& c : vsl.checks) ckpt_pool.give(std::move(c));
-                vsl.checks.clear();
-                release_slot_shared_kv(victim);
-            };
-            auto pipe_group_need_on_mtp = [&](const PGroup& G) -> int64_t {
-                if (slot_mtp_shared_binding(0) == nullptr) return 0;
-                int64_t need = 0;
-                for (int t = 0; t < G.S;) {
-                    const int first = t, b = G.rows[t];
-                    while (t < G.S && G.rows[t] == b) ++t;
-                    if (auto* mbb = slot_mtp_shared_binding(b)) {
-                        const int64_t max_c = slot_mtp[(size_t) b]->kv_state().max_cells;
-                        const int64_t span = std::min<int64_t>((int64_t) (t - first) + 1,
-                                                               std::max<int64_t>(0, max_c - G.pos[first]));
-                        need += std::max<int64_t>(0, strata::core::shared_kv_estimate_write_pages(*mbb, G.pos[first], span));
-                    }
-                }
-                return need;
-            };
-            auto pipe_pick_victim = [&](const PGroup& G, int s, int64_t deficit) -> int {
-                return strata::core::shared_kv_pick_window_victim(G.rows, G.S, deficit,
-                    [&](int b, int first, int n) -> strata::core::SharedKvSlotEvictCandidate {
-                        const BSlot& sl = bs[(size_t) b];
-                        if (!sl.active) return {};
-                        if (s < 0) {
-                            auto* mbb = slot_mtp_shared_binding(b);
-                            if (!mbb) return {};
-                            const int64_t max_c = slot_mtp[(size_t) b]->kv_state().max_cells;
-                            const int64_t span = std::min<int64_t>((int64_t) n + 1, std::max<int64_t>(0, max_c - G.pos[first]));
-                            const int64_t need = strata::core::shared_kv_estimate_write_pages(*mbb, G.pos[first], span);
-                            if (need <= 0) return {};
-                            return {b, true, false, false, sl.cached_tick, mbb->active_pages,
-                                    need, strata::core::shared_kv_exclusive_pages(*mbb)};
-                        }
-                        const auto& state = *bslot_ss[(size_t) s][(size_t) b];
-                        const int64_t need = strata::core::shared_kv_estimate_write_pages(state, G.pos[first], n);
-                        if (need <= 0) return {};
-                        return {b, true, false, false, sl.cached_tick, state.shared_kv->active_pages,
-                                need, strata::core::shared_kv_exclusive_pages(state)};
-                    });
-            };
-            auto pipe_trim_optional = [&](const PGroup& G) {
-                if (pmtp) {
-                    if (!G.forced) trim_shared_kv_proposals(G.rows, G.pos, G.S);
-                } else {
-                    for (int t = 0; t < G.S; ++t)
-                        if (!bs[(size_t) G.rows[t]].active) release_slot_shared_kv(G.rows[t]);
-                }
-            };
-            // The previous stages have already run. Keep their handoff (and any deferred
-            // commit inputs) aligned with the surviving rows instead of replaying state.
-            auto pipe_retain_rows = [&](PGroup& G, bool bare) -> bool {
-                int source[strata::kernels::kVerifyMaxT];
-                const int old_S = G.S;
-                G.S = strata::core::batch_select_rows(G.rows, G.tok, G.pos, old_S, source, [&](int b, int j) {
-                    return bs[(size_t) b].active && (!bare || G.forced || j == 0);
-                });
-                if (G.S == old_S) return true;
-                G.fixed = false;
-                G.compact = true;
-                G.active = 0;
-                for (int t = 0; t < G.S; ++t)
-                    if (t == 0 || G.rows[t] != G.rows[t - 1]) ++G.active;
-                if (G.S == 0) { G.inflight = false; G.forced = false; return true; }
-                const bool deferred = pmtp && !G.forced;
-                for (int k = deferred ? 0 : G.stage - 1; k < G.stage; ++k) {
-                    if (!stage_verifier(k).batch_repack_rows(G.rows, G.S, G.hbase, source, old_S,
-                                                             k == G.stage - 1, deferred, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return false;
-                    }
-                }
-                return true;
-            };
-            auto pipe_skv_recover = [&]() -> bool {
-                if (!any_shared_kv()) {
-                    pipe_skv_drain = false;
-                    pipe_skv_need = 0;
-                    return true;
-                }
-                if (pipe_stages_busy()) return true;   // Never synchronize while any stage graph is running
-                if (done_g >= 0) {
-                    const int dg = done_g;
-                    done_g = -1;
-                    if (!finish_group(dg, true)) return false;
-                }
-                const bool can_sync = !in_conc_prompt_read;
-                if (!can_sync) {
-                    // A failed stage may still be reading pinned page tables. Do not
-                    // reclaim or retry those rows until the reader joins and we fence.
-                    if (pipe_skv_uploads) return true;
-                    // STRATA_PIPED_CONCURRENT with reader thread active: no cudaDeviceSynchronize() (#31);
-                    // try lock-free CPU eviction of already-settled idle slots, and otherwise pause new launches
-                    // until the concurrent reader finishes.
-                    (void) evict_idle_shared_kv(std::max<int64_t>(pipe_skv_need, 1), -1, -1, /*ignore_in_main=*/false,
-                                                /*allow_evict_main=*/false, /*allow_sync=*/false,
-                                                pipe_slot_in_inflight_group);
-                    bool any_fits = false;
-                    for (int gi = 0; gi < (int) pg.size() && !any_fits; ++gi) {
-                        if (pg[(size_t) gi].inflight && pg[(size_t) gi].stage > 0) {
-                            const int s = pg[(size_t) gi].stage;
-                            if ((size_t) s >= bslot_ss.size() || bslot_ss[(size_t) s].empty() ||
-                                !bslot_ss[(size_t) s][0] || !bslot_ss[(size_t) s][0]->shared_kv ||
-                                !bslot_ss[(size_t) s][0]->shared_kv->arena) { any_fits = true; break; }
-                            const int64_t need_s = pipe_group_need_on_stage(pg[(size_t) gi], s);
-                            const int64_t free_s = bslot_ss[(size_t) s][0]->shared_kv->arena->free_pages();
-                            if (free_s >= need_s) any_fits = true;
-                        }
-                    }
-                    if (!pipe_inflight() && shared_kv_min_free_pages() >= std::max<int64_t>(pipe_skv_need, 1))
-                        any_fits = true;
-                    if (any_fits) { pipe_skv_drain = false; pipe_skv_need = 0; pipe_skv_blocked = -1; }
-                    return true;
-                }
-                // All pipeline stages are idle and no concurrent reader is active: safe to settle & synchronize.
-                if (pmtp && !pmtp_settle()) return false;
-                if (pipe_skv_uploads && !pmtp) {
-                    if (!settle_shared_kv_uploads()) { std::printf("ERR %s\n", err.c_str()); return false; }
-                }
-                if (pipe_skv_uploads && pipe_skv_blocked >= 0)
-                    pipe_trim_optional(pg[(size_t) pipe_skv_blocked]);
-                pipe_skv_uploads = false;
-                (void) evict_idle_shared_kv(std::max<int64_t>(pipe_skv_need, 1), -1, -1, /*ignore_in_main=*/false,
-                                            /*allow_evict_main=*/!in_prompt_read, /*allow_sync=*/true,
-                                            pipe_slot_in_inflight_group);
-                // Only the stalled window can supply a victim. A stage-zero drain caused
-                // by another group's pending reservations may no longer need one at all.
-                int victim = -1;
-                bool victim_is_mtp = false;
-                if (pipe_inflight()) {
-                    for (PGroup& G : pg) {
-                        if (!G.inflight || G.stage <= 0) continue;
-                        const int s = G.stage;
-                        const auto& binding = bslot_ss[(size_t) s][0]->shared_kv;
-                        if (!binding || !binding->arena) continue;
-                        if (pipe_group_need_on_stage(G, s) <= binding->arena->free_pages()) continue;
-                        // Drop padding and optional proposals first. Forced prompt rows
-                        // were already committed, so their surviving runs must stay whole.
-                        pipe_trim_optional(G);
-                        if (!pipe_retain_rows(G, /*bare=*/true)) return false;
-                        const int64_t deficit = pipe_group_need_on_stage(G, s) - binding->arena->free_pages();
-                        if (deficit > 0) victim = pipe_pick_victim(G, s, deficit);
-                        break;
-                    }
-                } else if (pipe_skv_blocked >= 0) {
-                    PGroup& G = pg[(size_t) pipe_skv_blocked];
-                    G.S = 0;
-                    for (int t = 0; t < GS; ++t) {
-                        const int b = pipe_skv_blocked * GS + t;
-                        if (!bs[(size_t) b].active) continue;
-                        G.rows[G.S] = b;
-                        G.pos[G.S++] = bs[(size_t) b].p;
-                    }
-                    int blocked_stage = -2;
-                    int64_t deficit = 0;
-                    for (int s = 0; s < n_pipe; ++s) {
-                        const auto& binding = bslot_ss[(size_t) s][0]->shared_kv;
-                        if (!binding || !binding->arena) continue;
-                        const int64_t d = pipe_group_need_on_stage(G, s) - binding->arena->free_pages();
-                        if (d > deficit) { deficit = d; blocked_stage = s; }
-                    }
-                    if (auto* mb0 = slot_mtp_shared_binding(0)) {
-                        const int64_t d = pipe_group_need_on_mtp(G) - mb0->arena->free_pages();
-                        if (d > deficit) { deficit = d; blocked_stage = -1; }
-                    }
-                    if (blocked_stage >= -1) {
-                        victim = pipe_pick_victim(G, blocked_stage, deficit);
-                        victim_is_mtp = (blocked_stage == -1);
-                    }
-                    G.S = 0;
-                }
-                if (victim >= 0) {
-                    pipe_end_slot_oom(victim, victim_is_mtp);
-                    // A forced read-ahead can also have rows in a borrowed group.
-                    for (PGroup& G : pg)
-                        if (G.inflight && std::find(G.rows, G.rows + G.S, victim) != G.rows + G.S &&
-                            !pipe_retain_rows(G, /*bare=*/false)) return false;
-                }
-                pipe_skv_blocked = -1;
-                pipe_skv_drain = false;
-                pipe_skv_need = 0;
-                return true;
-            };
-            if (pipe_skv_drain && !pipe_stages_busy()) {
-                if (!pipe_skv_recover()) return false;
-            }
-            // start waiting groups on free stages, the longest waiting first; a new step on stage 0 round-robin
-            for (int k = n_pipe - 1; k >= 0; --k) {
-                // All later stages have had a chance to launch; finish before stage 0
-                // tests adaptive rounds, checkpoints, or starts the completed group.
-                if (k == 0 && done_g >= 0) {
-                    const int dg = done_g;
-                    done_g = -1;
-                    if (!finish_group(dg, true)) return false;
-                }
-                if (stage_group[(size_t) k] >= 0 || pipe_skv_uploads) continue;
-                int pick = -1;
-                if (k > 0) {
-                    for (int gi = 0; gi < (int) pg.size(); ++gi)
-                        if (pg[(size_t) gi].inflight && pg[(size_t) gi].stage == k &&
-                            (pick < 0 || pg[(size_t) gi].since < pg[(size_t) pick].since))
-                            pick = gi;
-                    if (pick < 0) continue;
-                } else {
-                    // STRATA_PIPE_ADAPT_EVERY: a round is due, the pipeline empties first; STRATA_SLOT_READ: so it does for
-                    // a slot's turn checkpoint; pipe_skv_drain: drain before synchronous shared_kv eviction
-                    if (!may_start || pa_due() || rd_ck_pending > 0 || pipe_skv_drain) continue;
-                    int skv_pipe_retries = 0;
-                retry_pipe_stage0:
-                    pick = -1;
-                    for (int j = 0; j < (int) pg.size() && pick < 0; ++j) {
-                        const int gi = (int) ((rr + j) % (int64_t) pg.size());
-                        if (pg[(size_t) gi].inflight || !group_active(gi)) continue;
-                        // A normal non-MTP pipeline launch pads every interior hole up to its last active slot.
-                        // Do not launch that group while an interior co-read follower is protected.
-                        // The wall-time deadline also releases the group if no group can complete a window.
-                        if (!pmtp) {
-                            int last = -1;
-                            for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) last = t;
-                            bool held = false;
-                            for (int t = 0; t < last; ++t)
-                                if (!bs[(size_t) (gi * GS + t)].active &&
-                                    strata::program::batch_direct_slot::slot_protected_from_pad(
-                                        batch_direct_slot, gi * GS + t, direct_slot, co_held(gi * GS + t)))
-                                    held = true;
-                            if (held) continue;
-                        }
-                        if (pmtp) {   // a slot's proposal chain still running and no lookup for it: another group goes first
-                            bool ready = true;
-                            for (int t = 0; t < GS; ++t) {
-                                const int dr = pmtp_plan(gi * GS + t);
-                                if (dr < 0) return false;
-                                if (dr == 0) { ready = false; break; }
-                            }
-                            if (!ready) continue;
-                        }
-                        pick = gi;
-                    }
-                    // STRATA_SLOT_READ_AHEAD: nothing to start and a group stands idle - a slot that reads its turn
-                    // alone in its group, its last window still on its way through the stages, sends its next whole
-                    // window through the idle group's rows (only a whole one: one more layout of rows a slot)
-                    int ahead_b = -1;
-                    if (pick < 0 && slot_read_ahead) {
-                        int idle = -1;
-                        for (int gi = 0; gi < (int) pg.size() && idle < 0; ++gi)
-                            if (!pg[(size_t) gi].inflight && !group_active(gi)) idle = gi;
-                        for (int gi = 0; gi < (int) pg.size() && idle >= 0 && ahead_b < 0; ++gi) {
-                            if (!pg[(size_t) gi].inflight || !pg[(size_t) gi].forced) continue;
-                            int n_active = 0, b = -1;
-                            for (int t = 0; t < GS; ++t)
-                                if (bs[(size_t) (gi * GS + t)].active) {
-                                    ++n_active;
-                                    b = gi * GS + t;
-                                }
-                            if (n_active != 1 || !bs[(size_t) b].rd_on) continue;
-                            const int dr = pmtp_plan(b);
-                            if (dr < 0) return false;
-                            if (dr == 1 && 1 + bs[(size_t) b].w_rd + bs[(size_t) b].w_rd_x == pmtp_group_cap) {
-                                ahead_b = b;
-                                pick = idle;
-                            }
-                        }
-                    }
-                    if (pick < 0) continue;
-                    PGroup& G = pg[(size_t) pick];
-                    G.S = 0;
-                    G.fixed = false;
-                    G.compact = false;
-                    G.forced = false;
-                    if (pmtp) {   // the group's slots: each its token, then its own proposals - as many as could be emitted
-                        G.hbase = pmtp_group_cap * pick;
-                        G.S = 0;
-                        G.active = 0;
-                        G.forced = false;
-                        // a reading slot's rows: `x` and the prompt tokens behind it - or, with rows of its read in
-                        // flight (STRATA_SLOT_READ_AHEAD), the ones behind those
-                        auto read_rows = [&](int b, int n_rd) {
-                            const BSlot& sl = bs[(size_t) b];
-                            for (int j = 0; j <= n_rd; ++j) {
-                                const int64_t i = (int64_t) sl.fly + j;   // the row's place behind `x`
-                                G.rows[G.S] = b;
-                                G.tok[G.S] = i == 0 ? sl.x : sl.rd[sl.rd_at + (size_t) (i - 1)];
-                                G.pos[G.S] = sl.p + i;
-                                ++G.S;
-                            }
-                        };
-                        if (ahead_b >= 0) {
-                            G.active = 1;
-                            read_rows(ahead_b, bs[(size_t) ahead_b].w_rd + bs[(size_t) ahead_b].w_rd_x);
-                        }
-                        // STRATA_SLOT_READ_WIDE: the one slot of the group that runs, reading its turn with a whole
-                        // window's worth still to read, takes the whole window.  Only the whole one: every layout of
-                        // rows is a set of graphs on each stage (20-30 MiB of VRAM), so a read adds one layout a slot
-                        // to the ones its drafts already use, not one for every size in between.
-                        int wide_b = -1;
-                        if (slot_read_wide && ahead_b < 0) {
-                            int n_active = 0, last = -1;
-                            for (int t = 0; t < GS; ++t)
-                                if (bs[(size_t) (pick * GS + t)].active) {
-                                    ++n_active;
-                                    last = pick * GS + t;
-                                }
-                            if (n_active == 1 && bs[(size_t) last].rd_on &&
-                                1 + bs[(size_t) last].w_rd + bs[(size_t) last].w_rd_x == pmtp_group_cap)
-                                wide_b = last;
-                        }
-                        for (int t = 0; t < GS && ahead_b < 0; ++t) {
-                            const int b = pick * GS + t;
-                            const BSlot& sl = bs[(size_t) b];
-                            if (!sl.active) continue;   // an idle slot carries no row (its state is left untouched)
-                            ++G.active;
-                            if (sl.rd_on) {   // STRATA_SLOT_READ: the next prompt tokens of its turn, as pmtp_plan counted
-                                read_rows(b, sl.w_rd + (b == wide_b ? sl.w_rd_x : 0));
-                                continue;
-                            }
-                            G.rows[G.S] = b;
-                            G.tok[G.S] = sl.x;
-                            G.pos[G.S] = sl.p;
-                            ++G.S;
-                            // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
-                            const int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
-                                sl.w_n, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
-                            for (int j = 0; j < nd; ++j) {
-                                G.rows[G.S] = b;
-                                G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
-                                G.pos[G.S] = sl.p + 1 + j;
-                                ++G.S;
-                            }
-                        }
-                        if (G.S == 0) { G.inflight = false; continue; }   // every slot of the group went idle
-                    } else {
-                        G.active = 0;
-                        for (int t = 0; t < GS; ++t) if (bs[(size_t) (pick * GS + t)].active) {
-                            G.S = t + 1;
-                            ++G.active;
-                        }
-                        if (fixed_graph && !slot_kv_elastic && !batch_mtp && !batch_df2 && G.active >= fixed_graph_min) {
-                            bool safe = true;
-                            for (int t = 0; t < GS; ++t) {
-                                const int b = pick * GS + t;
-                                const BSlot& sl = bs[(size_t) b];
-                                if (!sl.active && (strata::program::batch_direct_slot::slot_protected_from_pad(
-                                                       batch_direct_slot, b, direct_slot, co_held(b)) ||
-                                                   sl.cached || sl.partial || !sl.pad_ready))
-                                    safe = false;
-                            }
-                            if (safe) { G.S = GS; G.fixed = true; }
-                        }
-                        G.hbase = pick * GS;
-                        for (int t = 0; t < G.S; ++t) {
-                            G.rows[t] = G.hbase + t;
-                            const BSlot& sl = bs[(size_t) G.rows[t]];
-                            G.tok[t] = sl.active ? sl.x : 0;
-                            G.pos[t] = sl.active ? sl.p : 0;
-                        }
-                    }
-                    // Pre-launch SharedKvArena capacity check across ALL pipeline stages BEFORE mutating slot/group state
-                    // or calling cudaDeviceSynchronize(). Drops optional fixed padding / speculative drafts first, and
-                    // drains in-flight pipeline stages before any synchronous eviction (no doorbell deadlock).
-                    if (any_shared_kv()) {
-                        auto stage_need_with_inflight = [&](int s) -> int64_t {
-                            int64_t need = pipe_group_need_on_stage(G, s);
-                            for (int gi2 = 0; gi2 < (int) pg.size(); ++gi2) {
-                                if (gi2 == pick || !pg[(size_t) gi2].inflight) continue;
-                                if (pg[(size_t) gi2].stage >= 0 && pg[(size_t) gi2].stage <= s &&
-                                    stage_group[(size_t) s] != gi2)
-                                    need += pipe_group_need_on_stage(pg[(size_t) gi2], s);
-                            }
-                            return need;
-                        };
-                        auto all_stages_fit = [&](int64_t& worst_need) -> bool {
-                            worst_need = 0;
-                            bool ok = true;
-                            for (int s = 0; s < n_pipe; ++s) {
-                                if ((size_t) s >= bslot_ss.size() || bslot_ss[(size_t) s].empty() ||
-                                    !bslot_ss[(size_t) s][0] || !bslot_ss[(size_t) s][0]->shared_kv ||
-                                    !bslot_ss[(size_t) s][0]->shared_kv->arena) continue;
-                                const int64_t ns = stage_need_with_inflight(s);
-                                if (ns > worst_need) worst_need = ns;
-                                const int64_t fs = bslot_ss[(size_t) s][0]->shared_kv->arena->free_pages();
-                                if (fs < ns) ok = false;
-                            }
-                            if (auto* mb0 = slot_mtp_shared_binding(0)) {
-                                int64_t nm = pipe_group_need_on_mtp(G);
-                                for (int gi2 = 0; gi2 < (int) pg.size(); ++gi2) {
-                                    if (gi2 == pick || !pg[(size_t) gi2].inflight) continue;
-                                    nm += pipe_group_need_on_mtp(pg[(size_t) gi2]);
-                                }
-                                if (nm > worst_need) worst_need = nm;
-                                if (mb0->arena->free_pages() < nm) ok = false;
-                            }
-                            return ok;
-                        };
-                        int64_t worst_need = 0;
-                        bool fits = all_stages_fit(worst_need);
-                        if (!fits && !pmtp && G.S > G.active) {
-                            // Keep the normal contiguous graph when it fits. Under pressure
-                            // remove interior holes as well as optional fixed-layout padding.
-                            int source[strata::kernels::kVerifyMaxT];
-                            G.S = strata::core::batch_select_rows(G.rows, G.tok, G.pos, G.S, source,
-                                [&](int b, int) { return bs[(size_t) b].active; });
-                            G.fixed = false;
-                            G.compact = true;
-                            fits = all_stages_fit(worst_need);
-                        }
-                        if (!fits && pmtp) {
-                            if (ahead_b >= 0) {
-                                // Skip optional read-ahead launch under page pressure.
-                                G.S = 0;
-                                continue;
-                            }
-                            if (G.S > G.active) {
-                                // Drop speculative drafts / extra read rows to 1 row per active slot before draining/dropping.
-                                G.S = 0;
-                                for (int t = 0; t < GS; ++t) {
-                                    const int b = pick * GS + t;
-                                    const BSlot& sl = bs[(size_t) b];
-                                    if (!sl.active) continue;
-                                    const int64_t i = sl.rd_on ? (int64_t) sl.fly : 0;
-                                    G.rows[G.S] = b;
-                                    G.tok[G.S] = (i == 0) ? sl.x : sl.rd[sl.rd_at + (size_t) (i - 1)];
-                                    G.pos[G.S] = sl.p + i;
-                                    ++G.S;
-                                }
-                                fits = all_stages_fit(worst_need);
-                            }
-                        }
-                        if (!fits) {
-                            G.S = 0;
-                            G.fixed = false;
-                            G.forced = false;
-                            pipe_skv_drain = true;
-                            pipe_skv_blocked = pick;
-                            pipe_skv_need = std::max<int64_t>(pipe_skv_need, worst_need);
-                            const bool can_sync_now = !pipe_stages_busy() && !pipe_inflight() && !in_conc_prompt_read;
-                            if (can_sync_now && skv_pipe_retries < (int) bs.size() + 2) {
-                                ++skv_pipe_retries;
-                                if (!pipe_skv_recover()) return false;
-                                if (!pipe_skv_drain) goto retry_pipe_stage0;
-                            }
-                            continue;
-                        }
-                    }
-                    if (ahead_b < 0) rr = pick + 1;
-                    else ++bt_rd_ahead;
-                    if (pmtp) {
-                        // STRATA_SLOT_READ_AHEAD: prompt rows only - kept whole whatever the last stage picks: every
-                        // stage commits the window behind its launch (below), and its rows are in flight for their slots
-                        if (slot_read_ahead) {
-                            G.forced = true;
-                            for (int t = 0; t < G.S; ++t) G.forced = G.forced && bs[(size_t) G.rows[t]].rd_on;
-                            for (int t = 0; t < G.S && G.forced; ++t) ++bs[(size_t) G.rows[t]].fly;
-                        }
-                    } else if (!G.compact) {
-                        for (int t = 0; t < G.S; ++t) {
-                            BSlot& sl = bs[(size_t) (pick * GS + t)];
-                            if (!sl.active) { sl.cached = false; release_slot_shared_kv(pick * GS + t); }   // its pad row writes its state
-                        }
-                    }
-                    G.inflight = true;
-                    G.stage = 0;
-                    if (batch_telemetry_enabled) G.started = Clock::now();
-                    // (with the doorbells on their own thread, a failure it set for a window that left this stage is
-                    // not cleared unseen)
-                    if (conc_serving && drive.d.failed) {
-                        std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed");
-                        return false;
-                    }
-                    drive.d.failed = false;
-                    apply_pending(false);
-                }
-                PGroup& G = pg[(size_t) pick];
-                strata::core::progress().busy.store(true);
-                if (k == 0) {   // the penalised slots' reply tails for the group's rows (the last stage draws them)
-                    const int* grows = G.rows;
-                    for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) {
-                        const BSlot& ps = bs[(size_t) grows[t]];
-                        if (ps.pen_n <= 0 || (t > 0 && grows[t - 1] == grows[t])) continue;
-                        // (a slot reading its turn has not reached its reply yet: no tail)
-                        const int64_t from = std::min<int64_t>((int64_t) ps.ids.size(),
-                                                               std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n));
-                        ver.set_slot_history(grows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
-                    }
-                }
-                const auto p4_l0 = p4.now();
-                std::array<std::array<int32_t, 2>, strata::kernels::kVerifyMaxT> idle_prev{};
-                if (G.fixed) for (int t = 0; t < G.S; ++t) {
-                    const int b = pick * GS + t;
-                    if (!bs[(size_t) b].active) {
-                        const auto& p = bslot_ss[(size_t) k][(size_t) b]->ple_prev;
-                        idle_prev[(size_t) t] = {p[0], p[1]};
-                    }
-                }
-                if (strata::core::qsa_kv_host_lazy()) {
-                    int64_t max_pos = 0;
-                    for (int t = 0; t < G.S; ++t) max_pos = std::max<int64_t>(max_pos, (int64_t) G.pos[t]);
-                    if (max_pos + 64 > strata::core::qsa_kv_host_pinned_cells() &&
-                        !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, max_pos + 64))) {
-                        std::printf("ERR the K/V cannot grow: no pinned RAM is left\n");
-                        return false;
-                    }
-                }
-                if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
-                           : G.compact ? stage_verifier(k).batch_launch_selected(G.rows, G.S, G.hbase, G.tok, G.pos, err)
-                                       : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
-                    if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
-                        // Atomic shared_kv_pool OOM before cudaGraphLaunch: roll back k==0 launch state (or leave
-                        // k > 0 paused at G.stage == k), drain running stages, and recover without terminating engine.
-                        err.clear();
-                        pipe_skv_drain = true;
-                        pipe_skv_uploads = true;
-                        pipe_skv_need = std::max<int64_t>(pipe_skv_need, (int64_t) G.S);
-                        if (k == 0) {
-                            pipe_skv_blocked = pick;
-                            if (pmtp && G.forced)
-                                for (int t = 0; t < G.S; ++t)
-                                    if (bs[(size_t) G.rows[t]].fly > 0) --bs[(size_t) G.rows[t]].fly;
-                            G.inflight = false;
-                            // Keep the failed layout until outstanding page uploads settle.
-                            G.fixed = false;
-                            G.forced = false;
-                        }
-                        continue;
-                    }
-                    std::printf("ERR %s\n", err.c_str());
-                    return false;
-                }
-                if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
-                if (G.fixed) for (int t = 0; t < G.S; ++t) {
-                    const int b = pick * GS + t;
-                    if (!bs[(size_t) b].active) {
-                        auto& p = bslot_ss[(size_t) k][(size_t) b]->ple_prev;
-                        p[0] = idle_prev[(size_t) t][0];
-                        p[1] = idle_prev[(size_t) t][1];
-                    }
-                }
-                if (pmtp && G.forced) {   // STRATA_SLOT_READ_AHEAD: prompt rows, all kept - this stage's commit follows its window
-                    std::fill(pm_all_kept.begin(), pm_all_kept.end(), 0);
-                    for (int t = 0; t < G.S; ++t) ++pm_all_kept[(size_t) G.rows[t]];
-                    if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, pm_all_kept.data(), G.tok, G.pos, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return false;
-                    }
-                    for (int t = 0; t < G.S; ++t) bs[(size_t) G.rows[t]].commit_pending = true;
-                }
-                p4.launched(k, pick, p4_l0);
-                stage_group[(size_t) k] = pick;
-                if (conc_serving) {   // the doorbell thread may be waiting between windows: the launch above is seen
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
-                    if (bell_waiting.load(std::memory_order_relaxed)) {
-                        std::lock_guard<std::mutex> lk(bell_mu);
-                        bell_cv.notify_one();
-                    }
-                }
-            }
-            if (pipe_skv_drain && !pipe_stages_busy()) {
-                if (!pipe_skv_recover()) return false;
-            }
-            if (drive.d.failed) { std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
-            // STRATA_SLOT_READ: the turn checkpoints the slots' own reads have reached, with nothing in flight - the
-            // save waits for each device, and a window in flight there may be waiting for this thread to serve its
-            // CPU experts.  The slots' sessions are at their checkpoints: no window of theirs started since.
-            if (rd_ck_pending > 0 && !pipe_inflight()) {
-                if (!pmtp_settle()) return false;
-                for (int b = 0; b < (int) bs.size(); ++b) {
-                    BSlot& sl = bs[(size_t) b];
-                    if (!sl.rd_ck_due) continue;
-                    sl.rd_ck_due = false;
-                    sl.rd_ck = -1;
-                    slot_checkpoint(b);
-                }
-                rd_ck_pending = 0;
-            }
-            if (pa_due() && !pipe_inflight()) {   // STRATA_PIPE_ADAPT_EVERY: the pipeline is empty - one round, as batch_step
-                if (pmtp && !pmtp_settle()) return false;   // STRATA_PIPED_MTP: the queued commits and draft chains are done first
-                const Clock::time_point ta = Clock::now();
-                pa_last = pa_windows;
-                if (pending.empty()) {
-                    const auto usnap = snapshot_usage();
-                    if (!adapt(usnap)) {
-                        std::printf("ERR an adaptive refill failed\n");
-                        return false;
-                    }
-                }
-                ++pa_rounds;
-                pa_swaps += (int64_t) pending.size();
-                if (pa_auto)
-                    pipe_adapt_every = strata::program::batch_groups::pipe_adapt_next(pipe_adapt_every, (long long) pending.size(),
-                                                                                      o.adapt_swaps);
-                apply_pending(true);   // the copies land and the tables follow (the next launch plans from them)
-                pa_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
-            }
-            if (batch_telemetry_enabled) {
-                const auto sample = stage_in_flight.sample(Clock::now(), !pipe_inflight() && !batch_on());
-                if (sample) {
-                    std::printf("PSTAT %zu %lld", sample->in_flight_us.size(), (long long) sample->elapsed_us);
-                    for (const int64_t busy : sample->in_flight_us) std::printf(" %lld", (long long) busy);
-                    std::printf("\n");
-                    std::fflush(stdout);
-                }
-            }
-            // every slot done: the last commits have run before anything reads a slot (between windows nothing does)
-            if (pmtp && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
-            if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
-                const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
-                p4.span_end(wall);
-                pc.flush(wall, pc_ex());
-                char pa_txt[224] = "";
-                if (pipe_adapt_every > 0)
-                    std::snprintf(pa_txt, sizeof pa_txt, "; adaptive tier (STRATA_PIPE_ADAPT_EVERY%s): %lld rounds, %lld experts "
-                                  "swapped in, %.0f ms%s", pa_auto ? "=auto" : "", (long long) pa_rounds, (long long) pa_swaps,
-                                  pa_ms, pa_auto ? (", every " + std::to_string(pipe_adapt_every) + " windows now").c_str() : "");
-                std::fprintf(stderr, "strata batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = "
-                                     "%.1f rows/s (admissions included)%s", o.batch_groups, GS, (long long) bt_windows,
-                             (long long) bt_rows, wall, 1000.0 * bt_rows / std::max(wall, 1e-9), pa_txt);
-                if (pmtp)
-                    std::fprintf(stderr, " (%lld of %lld proposals kept)", (long long) bt_accepted, (long long) bt_tokens);
-                if (plk)
-                    std::fprintf(stderr, " (lookup: %lld windows, %lld of %lld drafts kept)", (long long) bt_lk_windows,
-                                 (long long) bt_lk_ok, (long long) bt_lk_drafts);
-                if (bt_rd_rows > 0)
-                    std::fprintf(stderr, " (read in the slots: %lld prompt tokens, %lld turns, %lld windows ahead)",
-                                 (long long) bt_rd_rows, (long long) bt_rd_turns, (long long) bt_rd_ahead);
-                std::fprintf(stderr, "\n");
-                p4.flush();
-                pa_rounds = pa_swaps = 0;
-                pa_ms = 0;
-                for (int k = 0; k < n_pipe; ++k) {
-                    const std::string pr = stage_verifier(k).profile_report();
-                    if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %d (ms/window):%s\n", k + 1, pr.c_str());
-                }
-                if (g.n_qsa_layers() > 0 && !bslot_ss.empty()) {
-                    const auto tot = sample_batch_kv_stream();
-                    if (tot.any_streamed) {
-                        const auto wave = strata::program::kv_stream_telemetry::delta(tot, bt_kv_totals0);
-                        bt_kv_totals0 = tot;
-                        kv_stream_last_reported = tot;
-                        kv_stream_ever_reported = true;
-                        std::fprintf(stderr, "strata batch: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
-                                             "from RAM (cumulative: %.2f%% of %llu, %.1f MiB)%s\n",
-                                     wave.hit_pct(), (unsigned long long) wave.lookups, wave.ram_mib(kv_stream_blk_bytes),
-                                     tot.hit_pct(), (unsigned long long) tot.lookups, tot.ram_mib(kv_stream_blk_bytes),
-                                     tot.overflow ? " - OVERFLOW (too few resident cells)" : "");
-                    }
-                }
-                bt_windows = bt_rows = bt_tokens = bt_accepted = 0;
-                bt_lk_windows = bt_lk_drafts = bt_lk_ok = 0;
-                bt_rd_rows = bt_rd_turns = bt_rd_ahead = 0;
-                // (not while a prompt is read in a request: its windows ran beside it, and the watchdog stays on for
-                // the rest of the read, STRATA_PIPED_CONCURRENT; the request's end turns it off)
-                if (!in_prompt_read) strata::core::progress().busy.store(false);
-            }
-            return true;
-        };
-        auto pipe_drain = [&]() -> bool {
-            // A stage-zero OOM has no inflight group, but still owns pending uploads.
-            while (pipe_inflight() || pipe_skv_drain)
-                if (!pump(false)) return false;
-            return pmtp_settle();
-        };
         for (;;) {
-            line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
             // Between requests (nothing in flight): the park pools' upkeep, which the park and the prompt read leave alone
-            if (!batch_on() && !(piped && pipe_inflight()) && !strata::core::progress().busy.load()) {
+            if (!batch_on() && !strata::core::progress().busy.load()) {
                 pool_topup();
                 segpool_kick();
             }
-            if (batch_on() || (piped && pipe_inflight())) {
-                bool co_wait = false;
-                if (!(co_wait ? try_next_line_wait(line, 15) : try_next_line(line))) {
-                    if (!(piped ? pump(true) : batch_step())) return 1;
+            if (batch_on()) {
+                if (!try_next_line(line)) {
+                    if (!batch_step()) return 1;
                     continue;
-                }
-                // a request reads its prompt through every stage: the groups in flight finish first
-                // (STRATA_PIPE_BYIELD_NODRAIN: not for a BYIELD, which is dropped below)
-                if (piped && line.rfind("BSTOP ", 0) != 0 &&
-                    !(pipe_byield_nodrain_env() && line.rfind("BYIELD", 0) == 0)) {
-                    const int in_flight = (trace || pc.on()) ? (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) {
-                                                      return G.inflight; }) : 0;
-                    const auto td = Clock::now();
-                    if (!pipe_drain()) return 1;
-                    if (pc.on()) pc.drain(line, in_flight, std::chrono::duration<double, std::milli>(Clock::now() - td).count());
-                    if (trace) {   // STRATA_TRACE: what the drain before this line cost (BGEN: an admission's first phase)
-                        line_drain_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
-                        std::fprintf(stderr, "strata trace: drain for %.*s: %d groups in flight, %.1f ms\n",
-                                     (int) std::min(line.find(' '), line.size()), line.c_str(), in_flight, line_drain_ms);
-                        const bool timed = in_flight > 0 && line.rfind("BYIELD", 0) == 0;
-                        rows_wait = timed ? "the drain for BYIELD started" : nullptr;
-                        rows_wait_t = td;
-                        std::fflush(stderr);
-                    }
                 }
             } else if (!next_line(line)) {
                 break;
@@ -20641,9 +19178,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 continue;
             }
             if (line.rfind("BYIELD", 0) == 0) {   // for a prompt read that has ended meanwhile
-                if (trace && piped)
-                    std::fprintf(stderr, "strata trace: BYIELD dropped, %d groups in flight\n",
-                                 (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
                 continue;
             }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
@@ -20677,7 +19211,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 admit_slot = (int) b;
                 bs[(size_t) b].co_pending = false; // this BGEN consumes the protected co-read, if any
                 admit_max_new = mn;
-                adm_drain_ms = line_drain_ms;
                 co_set = std::move(co_pending);
                 co_pending.clear();
                 // Keep `line` intact and point directly at its tail `e2` to avoid copying a multi-megabyte prompt.
@@ -21114,9 +19647,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             // embedding floats, so a picture encoded again with other bits still matches.  Absent: the embeddings' hash.
             std::vector<uint64_t> req_img_keys;
             bool req_pcie_set = false;   // the request names its own share (the measured one holds meanwhile)
-            // slot_read=1 (BGEN): the server takes DONE and BADM without a token, so the turn may be read in its slot
-            // (STRATA_SLOT_READ, below).  Absent = the admission's first token on the main sessions, as before.
-            bool req_slot_read = false;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -21171,7 +19701,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     else if (key == "mask") req_mask = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
-                    else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "slot_read") continue;   // Accepted for compatibility with pipelined servers.
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -21420,7 +19950,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
-            if (batch_direct_slot && pmtp && !pmtp_settle()) return 1;
             direct_slot = -1;
             // STRATA_MTP_ROOM_MIN: this request points the prompt path's ring at the drafter's experts, if it reads
             // enough new tokens and the room applies here.  The open is below, once `read_from` is known: the
@@ -21677,167 +20206,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 }
             }
             auto parked = conversations.best(ids, req_imgs, want_cvec);   // (found again when the SSD read evicts)
-            // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
-            // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
-            // that slot - its new tokens as rows of the slot's own windows in the pipelined groups, all kept - instead
-            // of through the main sessions.  The usual admission copies the slot's K/V to the main sessions and back
-            // (the whole conversation, twice), parks the conversation the main sessions held, lends and refills the
-            // prompt path's cache slots and reads the turn there with every slot stopped: measured on 2x RTX 3090 with
-            // two 178K-token conversations, 3.2-3.5 s for a turn of 400-580 new tokens in which nothing decodes.  Here
-            // nothing is copied and no other slot stops: the read starts at the slot's turn checkpoint (restored in
-            // place: the cells below it are the slot's own) or at its live state, its windows run beside the other
-            // slots', and the checkpoint of the new turn boundary is taken from the slot when the read reaches it.
-            // Only where the slot is the best source (nothing parked holds more) and the turn is short enough
-            // (STRATA_SLOT_READ_MAX); pictures, logprobs and a pinned prefix take the usual path.
-            if (slot_read && req_slot_read && admit_slot >= 0 && !geni && req_imgs.empty() && req_logprobs < 0 &&
-                req_pin == 0 && !bs[(size_t) admit_slot].partial) {
-                const int b = admit_slot;
-                const ConvCheckpoint* rd_ck = nullptr;
-                int64_t rd_from = -1;
-                if (slot_source == b) {
-                    rd_ck = slot_ck;
-                    rd_from = slot_tokens;
-                } else if (slot_source < 0 && lent_slot == b && !from_live && !bs[(size_t) b].active && bs[(size_t) b].cached) {
-                    // (the main sessions still hold this conversation and would restore the slot's checkpoint there)
-                    for (const ConvCheckpoint& c : bs[(size_t) b].checks)
-                        if ((int64_t) c.ids.size() == resume && starts_with(c.ids, c.imgs)) {
-                            rd_ck = &c;
-                            rd_from = resume;
-                        }
-                }
-                if (rd_from >= 1 && (int64_t) parked.tokens <= rd_from && n - rd_from <= slot_read_max &&
-                    (rd_ck == nullptr || rd_ck->stage_parts.size() == stages.size())) {
-                    BSlot& sl = bs[(size_t) b];
-                    if (!ensure_slot_gdn(b, err) || !ensure_slot_kv(b, n + 64, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return 1;
-                    }
-                    if (!pmtp_settle()) return 1;   // (what the slots' last windows queued - commits, chains - has run)
-                    if (any_shared_kv() && n > rd_from) {
-                        const int64_t ps = shared_kv_page_size();
-                        const int64_t rd_need = (n - rd_from + ps - 1) / ps + 2;
-                        (void) evict_idle_shared_kv(rd_need, b, -1, /*ignore_in_main=*/false, /*allow_evict_main=*/false);
-                    }
-                    const bool from_ck = rd_ck != nullptr;
-                    if (from_ck)
-                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                            if (cudaDeviceSynchronize() != cudaSuccess ||
-                                !checkpoint_restore(k == 0 ? *rd_ck : rd_ck->stage_parts[k - 1], *bslot_ss[k][(size_t) b], g)) {
-                                std::printf("ERR restoring a conversation checkpoint failed\n");
-                                return 1;
-                            }
-                            if (bslot_ss[k][(size_t) b]->shared_kv)
-                                strata::core::shared_kv_truncate(*bslot_ss[k][(size_t) b], rd_from, nullptr);
-                        }
-                    {   // the slot's drafter: its ring may hold cells past the checkpoint, from the reply it drafted for
-                        const strata::core::OnDevice on_mtp(slot_mtp[(size_t) b]->device());
-                        if (!slot_mtp[(size_t) b]->idle(err)) {
-                            std::printf("ERR %s\n", err.c_str());
-                            return 1;
-                        }
-                        if (from_ck) {
-                            slot_mtp[(size_t) b]->kv_restore(rd_from);
-                            if (auto* mb = slot_mtp_shared_binding(b))
-                                strata::core::shared_kv_truncate(*mb, rd_from, nullptr);
-                        }
-                        slot_mtp[(size_t) b]->set_prompt_len(n);
-                    }
-                    const strata::kernels::SamplerParams rd_sp = request_sampling();
-                    bs[(size_t) b].pad_ready = false;
-                    ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
-                    if (!ver.set_slot_logit_bias(b, req_bias, err)) {   // and its own logit bias
-                        std::printf("ERR %s\n", err.c_str());
-                        return 1;
-                    }
-                    // its checkpoints up to there stay (prefixes of what it holds, so of this prompt); a longer one was
-                    // of the reply it leaves behind
-                    std::vector<ConvCheckpoint> kept;
-                    for (ConvCheckpoint& c : sl.checks) {
-                        if ((int64_t) c.ids.size() <= rd_from) kept.push_back(std::move(c));
-                        else if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
-                    }
-                    std::vector<int32_t> held = std::move(sl.ids);
-                    held.resize((size_t) rd_from);
-                    const bool held_cvec = sl.cvec;
-                    sl = BSlot{};
-                    sl.pad_bias_free = req_bias.empty();
-                    sl.ids = std::move(held);
-                    sl.checks = std::move(kept);
-                    sl.cvec = held_cvec;
-                    sl.active = true;
-                    sl.cached_tick = ++slot_cache_clock;
-                    sl.req_gen = next_batch_gen++;
-                    sl.prompt_len = (size_t) n;
-                    sl.x = (int32_t) ids[(size_t) rd_from];
-                    sl.p = rd_from;
-                    sl.max_new = admit_max_new;
-                    sl.t0 = Clock::now();
-                    sl.rd.reserve((size_t) (n - rd_from - 1));
-                    for (int64_t i = rd_from + 1; i < n; ++i) sl.rd.push_back((int32_t) ids[(size_t) i]);
-                    sl.rd_on = true;
-                    sl.rd_n = n - rd_from;
-                    sl.rd_t0 = r0;
-                    {   // the penalty window of the slot's decode, as an admission sets it: the reply, from the last prompt token
-                        static const bool rd_pen_prompt = strata::kernels::penalty_counts_prompt(::strata::program::RuntimeConfig::value("STRATA_PENALTY_PROMPT"));
-                        const bool slot_pen = rd_sp.penalty_last_n > 0 && (rd_sp.penalty_repeat != 1.0f || rd_sp.penalty_freq != 0.0f || rd_sp.penalty_present != 0.0f);
-                        sl.pen_n = slot_pen ? std::min(rd_sp.penalty_last_n, kPenaltyWindowCap) : 0;
-                        sl.reply0 = (int64_t) strata::kernels::penalty_window_from((size_t) (n - 1), rd_pen_prompt);
-                        if (req_pen_from >= 0 && !rd_pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);
-                    }
-                    // the turn boundary the read checkpoints (the last <|im_start|> past where it starts, as the prompt
-                    // path splits its read; #458: not the server's trailing effort turn)
-                    if (req_ckpt && o.turn_token >= 0) {
-                        int64_t turn_at = -1;
-                        for (int64_t i = n - 1; i > rd_from; --i)
-                            if (ids[(size_t) i] == o.turn_token) { turn_at = i; break; }
-                        if (turn_at > 0 && o.tail_role_token >= 0) {
-                            // A restored checkpoint can be exactly at the start of the temporary turn.
-                            const int64_t first = from_ck ? rd_from : rd_from + 1;
-                            for (int64_t i = turn_at - 1; i >= first; --i)
-                                if (ids[(size_t) i] == o.turn_token) {
-                                    if (ids[(size_t) i + 1] == o.tail_role_token) turn_at = i;
-                                    break;
-                                }
-                        }
-                        if (turn_at > rd_from) sl.rd_ck = turn_at;  // at rd_from the slot kept it above
-                    }
-                    if (plk) {
-                        // STRATA_PIPED_LOOKUP: the slot's lookup history - its tokens and the one its next window was to
-                        // feed - goes on with this prompt where the prompt continues it, and is indexed again where the
-                        // read starts earlier (the turn checkpoint): at the reply's first token it is the whole prompt
-                        strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) b];
-                        const std::vector<int32_t>& h = sx.history();
-                        bool on = h.size() >= (size_t) rd_from && h.size() <= (size_t) n;
-                        for (size_t i = (size_t) std::max<int64_t>(0, rd_from - 64); on && i < h.size(); ++i)
-                            on = h[i] == (int32_t) ids[i];
-                        const size_t have = on ? h.size() : 0;
-                        std::vector<int32_t> rest;
-                        rest.reserve((size_t) n - have);
-                        for (size_t i = have; i < (size_t) n; ++i) rest.push_back((int32_t) ids[i]);
-                        if (!on) sx.reset();
-                        sx.append(rest.data(), rest.size());
-                        sx.set_prompt_len((size_t) n);
-                    }
-                    const double set_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
-                    std::fprintf(stderr, "strata batch: slot %d reads its conversation's next turn in its own windows: %lld "
-                                         "tokens after the %lld it holds (%s), set up in %.1f ms\n", b, (long long) (n - rd_from),
-                                 (long long) rd_from, from_ck ? "its turn checkpoint" : "all it holds", set_ms);
-                    // DONE <generated 0> <prompt> <prompt ms> <decode ms> length <drafts> <reused> ... <read>: the admission's
-                    // answer without a token; the reply's first one is the slot's first BT, its BDONE says what the read took
-                    std::printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %lld 0 chunk=0 experts_streamed=0\n",
-                                (long long) n, set_ms, (long long) rd_from, (long long) (n - rd_from));
-                    std::printf("BADM %d 1\n", b);
-                    std::fflush(stdout);
-                    adm_drain_ms = 0.0;
-                    admit_slot = -1;
-                    continue;
-                }
-            }
-            // STRATA_KQP_METAL=1: fast-admit a co-read follower whose slot already holds exact prompt[0..n-2]
-            // directly into the next batch window (zero slot<->main copy, zero serial T=1 window, 0-ULP exact!).
-            // A direct slot read above needs no copy. Otherwise main keeps its
-            // live cache and checkpoints, so a non-CoW slot needs separate pages.
+            // Main keeps its cache and checkpoints, so a non-CoW slot needs separate pages.
             // Count only active owners against capacity: idle pages (including
             // the destination's old cache) can be reclaimed at handoff.
             const bool shared_admit = admit_slot >= 0 && any_shared_kv();
@@ -21943,11 +20312,10 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         return strata::program::batch_direct_slot::select_solo_slot(sv.data(), (int) sv.size(), slot_source);
                     };
                     direct_slot = pick_solo();
-                    while (direct_slot < 0 && (batch_on() || (piped && pipe_inflight()))) {
-                        if (!(piped ? pump(true) : batch_step())) return 1;
+                    while (direct_slot < 0 && batch_on()) {
+                        if (!batch_step()) return 1;
                         direct_slot = pick_solo();
                     }
-                    if (piped && pipe_inflight() && !pipe_drain()) return 1;
                     if (direct_slot < 0) {
                         std::printf("ERR batch direct slot: no idle slot available for solo request\n");
                         return 1;
@@ -23386,7 +21754,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             }();
             static double itl_rate = 0.0;   // tok/s of full pieces read with ITL cap enabled (EWMA, half weight)
             // Disable busy piece/borrow capping only when concurrent read is actually active (requires --no-prefill-borrow).
-            const bool itl_eligible = itl_target_ms > 0.0 && o.batch > 0 && !piped && stages.empty() &&
+            const bool itl_eligible = itl_target_ms > 0.0 && o.batch > 0 &&
                                       !o.prefill_head_alias && !(conc1 && o.no_prefill_borrow && ss.shared_kv == nullptr);
             auto itl_cap_chunk = [&](int64_t chunk) -> int64_t {
                 if (!itl_eligible || !batch_on()) return chunk;
@@ -24231,7 +22599,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 bool last_conc_green = false;
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     last_conc_green = false;
-                    if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
+                    if (!conc1 || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
                         !req_imgs.empty() || kvg.on || slot_kv_elastic || slot_gdn_elastic || ss.shared_kv != nullptr ||
                         (!co_set.empty() && !co_tried && admit_slot >= 0))
                         // co_run mutates follower slot sessions and may synchronize the device; do it before
@@ -24380,290 +22748,8 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                                  (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     return false;
                 };
-                // Opt-in, experimental: STRATA_PIPED_CONCURRENT=1 reads the prompt on a thread of its own while
-                // this thread keeps the slot groups decoding through the pipeline (pump), so they never stop for it
-                // and the read has no drain inside it.  The prompt and the windows use their own streams and memory
-                // (the prompt's K/V goes to the main sessions, the slots' to theirs; the PLE table is locked), and
-                // the adaptive tier stands still (its round landed before the read).  The slots the prompt borrowed
-                // were lent before this read with nothing in flight and are refilled after it, so the windows see
-                // them missing and compute those experts on the CPU, as between pieces.  A BYIELD ends the run at
-                // its next chunk (Prefill::stop_at_chunk): the pipeline is drained there and the part read gives
-                // way as below, or the read goes on from there.
-                // Not where a read's thread allocates or frees (the idle stage's help, STRATA_PREFILL_HELP; the batched
-                // draft K/V, STRATA_SPLIT_MTP_BATCH: a free waits for the device), where serving a doorbell makes a
-                // CUDA call (--pcie-mode dma, the Foresight swap space STRATA_FS_SLOTS, the helper caches), and where
-                // the expert source recycles the buffers it hands out (the GGUF in place, an unbuffered source, the
-                // I/O read-ahead: one thread at a time).  Pictures are read the usual way (their rows go up through
-                // pinned slots of a size known only then).
-                static const bool pr_conc = [&] {
-                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPED_CONCURRENT");
-                    if (v == nullptr || std::atoi(v) == 0) return false;
-                    auto env_on = [](const char* k) {
-                        const char* x = ::strata::program::RuntimeConfig::value(k);
-                        return x != nullptr && std::atoi(x) != 0;
-                    };
-                    strata::program::ConcurrentReadSetup s;
-                    s.prefill_help = env_on("STRATA_PREFILL_HELP");
-                    s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
-                    s.fs_slots = env_on("STRATA_FS_SLOTS");
-                    s.pcie_dma = o.pcie_mode == "dma";
-                    // (--remote-expert-opt works only through a helper cache, so without one it does not count)
-                    s.helper_caches = prefill_src != srcp;
-                    for (int r = 0; r < 3; ++r) s.helper_caches |= o.expert_cache_remote[(size_t) r] > 0;
-                    s.staged_source = srcp == &src && src.stages_blobs();
-                    s.other_source = srcp != &src && srcp != &arena_src;
-                    if (const char* why = strata::program::concurrent_read_off(s)) {
-                        std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT is off beside %s\n", why);
-                        return false;
-                    }
-                    return true;
-                }();
-                // STRATA_PIPED_CONCURRENT_MIN=N (opt-in, with STRATA_PIPED_CONCURRENT=1): only a read of at least N tokens
-                // runs beside the decoding slots on its own thread; a shorter one takes the usual path (drained windows,
-                // no priority streams' cost on the short prompts' TTFT and throughput).  Unset or 0: every read, as before.
-                static const int64_t pr_conc_min = [] {
-                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPED_CONCURRENT_MIN");
-                    return v != nullptr ? (int64_t) std::max(0LL, std::atoll(v)) : (int64_t) 0;
-                }();
-                if (piped && pr_conc && req_imgs.empty() && ss.shared_kv == nullptr && (b0 - a0) >= pr_conc_min) {   // (with no slot decoding it only watches for a BYIELD)
-                    // the drafter's prompt pass captures its graphs and grows its records at first use, and the
-                    // prompt path's pinned upload slots grow at their first larger upload: done here, with nothing in
-                    // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and
-                    // can wait for the device, #31)
-                    if (use_mtp && !mtp.reserve_prefill(C, e)) return false;
-                    if (!sp.reserve_uploads(C))
-                        std::fprintf(stderr, "strata batch: the prompt path's pinned upload slots could not be "
-                                             "reserved (they grow at first use)\n");
-                    // where the read's thread and the doorbell thread run: on Linux a thread inherits its creator's
-                    // CPUs, and the host thread is pinned to the one core the pool leaves it, so both would share that
-                    // core with the host thread that pumps the windows - every window then waits its turn there for
-                    // the doorbell of each layer (4x RTX 5080, 4 stages: 6 rows/s during a read).  They move off the
-                    // host's core and the pool workers' CPUs instead (--aux-cpus places them, when it is on).
-                    // STRATA_PIPED_CONCURRENT_UNPIN=0 keeps the inherited CPUs (an A/B); STRATA_TEST_CONC_ON_HOST_CPU=1
-                    // (Windows, a test) puts them on the host thread's CPUs first, as Linux does.
-                    static const bool conc_unpin = [] {
-                        const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPED_CONCURRENT_UNPIN");
-                        return v == nullptr || std::atoi(v) != 0;
-                    }();
-#if defined(_WIN32)
-                    static const bool conc_on_host = ::strata::program::RuntimeConfig::value("STRATA_TEST_CONC_ON_HOST_CPU") != nullptr;
-                    std::vector<ULONG> host_cpu_sets;
-                    if (conc_on_host) {
-                        const HANDLE self = GetCurrentThread();
-                        ULONG count = 0;
-                        if (GetThreadSelectedCpuSets(self, nullptr, 0, &count) ||
-                            GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-                            host_cpu_sets.resize(count);
-                            if (count && !GetThreadSelectedCpuSets(self, host_cpu_sets.data(), count, &count))
-                                host_cpu_sets.clear();
-                        }
-                        static bool said = false;
-                        if (!said) {
-                            said = true;
-                            std::fprintf(stderr, "strata batch: test: the read's and the doorbell threads start on the "
-                                                 "host thread's %zu CPU set(s)%s\n", host_cpu_sets.size(),
-                                         conc_unpin ? ", then leave them (the fix)"
-                                                    : " and stay there (as on Linux)");
-                        }
-                    }
-#endif
-                    // the threads that already inherited the host's core (the prompt path's copy threads, started by
-                    // the first prompt on the host thread) work during the read too: off that core as well (Linux)
-                    if (conc_unpin && !strata::aux_cpus::enabled())
-                        if (const int moved = strata::aux_cpus::release_host_inheritors(); moved > 0)
-                            std::fprintf(stderr, "strata batch: %d threads that ran on the host thread's core moved off "
-                                                 "it, for reads beside the slots\n", moved);
-                    auto conc_thread_cpus = [&] {
-                        strata::aux_cpus::pin_current_thread();
-#if defined(_WIN32)
-                        const HANDLE self = GetCurrentThread();
-                        if (conc_on_host && !host_cpu_sets.empty())
-                            SetThreadSelectedCpuSets(self, host_cpu_sets.data(), (ULONG) host_cpu_sets.size());
-                        if (conc_unpin && conc_on_host) SetThreadSelectedCpuSets(self, nullptr, 0);
-#else
-                        if (conc_unpin && !strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
-#endif
-                    };
-                    // the slots' doorbells are served on a thread of their own for the read, which makes no CUDA
-                    // call: a call here or on the read's threads can wait for the driver's lock while its holder
-                    // waits for the GPU (a free; a module the first kernel of a shape loads), and a window on that
-                    // GPU waits for its doorbell (#31).  Ends (and hands the service back to pump) on every exit.
-                    struct Doorbells {
-                        std::atomic<bool> on{true};
-                        std::thread th;
-                        std::function<void()> wake, off;
-                        ~Doorbells() {
-                            on.store(false, std::memory_order_release);
-                            if (wake) wake();
-                            if (th.joinable()) th.join();
-                            if (off) off();
-                        }
-                    } bells;
-                    for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_external_serve(true);
-                    conc_serving = true;
-                    bells.off = [&] {
-                        for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_external_serve(false);
-                        conc_serving = false;
-                    };
-                    bells.wake = [&] {
-                        std::lock_guard<std::mutex> lk(bell_mu);
-                        bell_cv.notify_one();
-                    };
-                    bells.th = std::thread([&] {
-                        conc_thread_cpus();
-                        auto any_busy = [&] {
-                            for (int k = 0; k < n_pipe; ++k)
-                                if (stage_verifier(k).batch_busy()) return true;
-                            return false;
-                        };
-                        while (bells.on.load(std::memory_order_acquire)) {
-                            bool busy = false;
-                            for (int k = 0; k < n_pipe; ++k) {
-                                auto& vk = stage_verifier(k);
-                                if (vk.batch_busy()) {
-                                    busy = true;
-                                    vk.batch_serve(win_pool_fn, win_pool_user);
-                                }
-                            }
-                            if (busy) continue;
-                            // STRATA_TEST_BELL_SLEEP_US=N (a test, an A/B of the wait below): sleep N us instead, as
-                            // the first form of this thread did (a whole timer tick on Windows)
-                            static const int test_sleep_us = [] {
-                                const char* t = ::strata::program::RuntimeConfig::value("STRATA_TEST_BELL_SLEEP_US");
-                                return t != nullptr ? std::max(0, std::atoi(t)) : 0;
-                            }();
-                            if (test_sleep_us > 0) {
-                                std::this_thread::sleep_for(std::chrono::microseconds(test_sleep_us));
-                                continue;
-                            }
-                            // no window in flight: wait for pump's next launch (it notifies when this is set; the
-                            // fences pair the flag with batch_launch's running flag, so one of the two sides sees the
-                            // other), or for the end of the read
-                            std::unique_lock<std::mutex> lk(bell_mu);
-                            bell_waiting.store(true, std::memory_order_relaxed);
-                            std::atomic_thread_fence(std::memory_order_seq_cst);
-                            bell_cv.wait_for(lk, std::chrono::milliseconds(2),
-                                             [&] { return !bells.on.load(std::memory_order_acquire) || any_busy(); });
-                            bell_waiting.store(false, std::memory_order_relaxed);
-                        }
-                    });
-                    for (int64_t q0 = a0; q0 < b0;) {
-                        const auto tc = Clock::now();
-                        const int64_t rows0 = pipe_rows;
-                        // per stage, for the read's log line: its windows and the host time that set them up (the
-                        // PLE gather included, which waits while the prompt holds the table) - both this thread's
-                        std::vector<std::pair<int64_t, double>> st0((size_t) n_pipe);
-                        for (int k = 0; k < n_pipe; ++k)
-                            st0[(size_t) k] = {stage_verifier(k).windows, stage_verifier(k).ms_host};
-                        std::atomic<bool> done{false};
-                        std::atomic<int> want_yield{-1};
-                        bool read_ok = true;
-                        std::string read_err;
-                        in_prompt_read = true;
-                        in_conc_prompt_read = true;
-                        sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
-                        share_gate();   // on this thread, before the reader starts
-                        std::thread reader([&] {
-                            conc_thread_cpus();
-                            try {   // (an exception leaving a std::thread ends the process: a failed read instead)
-                                if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
-                                read_ok = sp.run(ids.data() + q0, b0 - q0, q0, read_err);
-                            } catch (const std::exception& x) {
-                                read_ok = false;
-                                read_err = std::string("the prompt read failed: ") + x.what();
-                            } catch (...) {
-                                read_ok = false;
-                                read_err = "the prompt read failed";
-                            }
-                            done.store(true, std::memory_order_release);
-                            { std::lock_guard<std::mutex> lk(in_mu); }   // (the loop below may be waiting on in_cv)
-                            in_cv.notify_all();
-                        });
-                        struct ReadEnd {   // on every way out of this round (an exception too): the reader joined first
-                            std::thread& t;
-                            std::function<bool()>& hook;
-                            bool& reading;
-                            bool& concurrent;
-                            ~ReadEnd() {
-                                if (t.joinable()) t.join();
-                                concurrent = false;
-                                hook = nullptr;
-                                reading = false;
-                            }
-                        } read_end{reader, sp.stop_at_chunk, in_prompt_read, in_conc_prompt_read};
-                        bool pump_ok = true;
-                        size_t seen = 0;   // in_lines' length after the last look: a line that comes wakes the wait
-                        while (!done.load(std::memory_order_acquire)) {
-                            const bool decoding = pump_ok && (batch_on() || pipe_inflight());
-                            if (decoding) pump_ok = pump(true);
-                            std::unique_lock<std::mutex> lk(in_mu);
-                            if (!decoding)   // nothing to pump: until the read ends or a line comes (both notify)
-                                in_cv.wait_for(lk, std::chrono::milliseconds(2), [&] {
-                                    return done.load(std::memory_order_acquire) || in_lines.size() != seen;
-                                });
-                            // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD ends the read at
-                            // its next chunk
-                            for (auto it = in_lines.begin(); it != in_lines.end();) {
-                                if (it->rfind("BSTOP ", 0) == 0) {
-                                    const int b = std::atoi(it->c_str() + 6);
-                                    if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
-                                    it = in_lines.erase(it);
-                                } else if (it->rfind("BYIELD ", 0) == 0 && want_yield.load() < 0) {
-                                    want_yield.store(std::atoi(it->c_str() + 7), std::memory_order_release);
-                                    it = in_lines.erase(it);
-                                } else {
-                                    ++it;
-                                }
-                            }
-                            seen = in_lines.size();
-                        }
-                        reader.join();   // (a failed window leaves the read to finish: it is not stopped mid-run)
-                        in_conc_prompt_read = false;
-                        sp.stop_at_chunk = nullptr;
-                        if (!pump_ok || !pipe_drain()) {
-                            batch_fatal = true;
-                            e = "a pipelined batch window failed";
-                            return false;
-                        }
-                        in_prompt_read = false;
-                        const int64_t q = read_ok && sp.stopped_at() >= 0 ? q0 + sp.stopped_at() : b0;
-                        const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - tc).count();
-                        std::string per;
-                        for (int k = 0; k < n_pipe; ++k) {
-                            const auto& v = stage_verifier(k);
-                            const int64_t w = v.windows - st0[(size_t) k].first;
-                            char b[96];
-                            const double host = w > 0 ? (v.ms_host - st0[(size_t) k].second) / (double) w : 0.0;
-                            std::snprintf(b, sizeof b, "%sstage %d: %lld windows, %.1f ms host each", k ? "; " : "",
-                                          k + 1, (long long) w, host);
-                            per += b;
-                        }
-                        std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms "
-                                             "(concurrent, to %lld of %lld); the slots decoded %lld rows meanwhile "
-                                             "(%.1f rows/s; %s)\n",
-                                     (long long) (q - q0), read_ms, (long long) q, (long long) n,
-                                     (long long) (pipe_rows - rows0),
-                                     read_ms > 0.0 ? 1000.0 * (double) (pipe_rows - rows0) / read_ms : 0.0,
-                                     per.c_str());
-                        if (!read_ok) {
-                            e = read_err;
-                            return false;
-                        }
-                        if (q < b0 && give_way(want_yield.load(), q, e)) return false;
-                        q0 = q;   // done, or the give-way was not taken there: the rest goes on the same way
-                    }
-                    return true;
-                }
-                // Opt-in: STRATA_PREFILL_YIELD_TOKENS=N / --prefill-yield-tokens N (unset / 0: this block is skipped and
-                // nothing below changes).  Beside decoding writer slots the read goes in sub-pieces of N tokens on the
-                // read's chunk grid (prefill_yield.hpp: the plan's chunk, else the buffers'), and between two sub-pieces
-                // every writer runs exactly ONE decode step - off the pipeline one batch window (batch_step); on the
-                // pipelined groups one window per active group (pump), then the pipeline is drained before the next
-                // sub-piece.  Token-budgeted: no timer.  A BYIELD is taken at a sub-piece end on the grid.  With no
-                // writer decoding (from the start, or once the last one finished) the rest of the read goes on below,
-                // as before.  STRATA_PREFILL_YIELD_TOKENS_EXACT=1: whole grid chunks only (the reader reads the same
-                // chunks as off; the writers' rows never depend on the read) and off where the read lends expert slots.
-                // STRATA_PIPED_CONCURRENT (above) and STRATA_BATCH_CONCURRENT_READ win when they are on.
+                // Yield one batch window between prompt pieces while writers remain active.
+                // Exact mode only yields on the chunk grid and forbids expert slot loans.
                 static const int64_t py_tokens = strata::program::prefill_yield::tokens_setting(
                     o.prefill_yield_tokens, ::strata::program::RuntimeConfig::value("STRATA_PREFILL_YIELD_TOKENS"), ::strata::program::RuntimeConfig::value("STRATA_Q4_ARCH"));
                 if (py_tokens > 0) {
@@ -24681,8 +22767,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     if (py_piece > 0) {
                         const int64_t py_a = a0;
                         const auto py_t0 = Clock::now();
-                        const int64_t py_rows0 = pipe_rows;
-                        int64_t py_pieces = 0, py_rounds = 0, py_stuck = 0;
+                        int64_t py_pieces = 0, py_rounds = 0;
                         double py_dec_ms = 0.0;
                         int64_t q = a0;
                         while (q < b0) {
@@ -24713,23 +22798,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                             if (!batch_on()) break;   // the last writer finished: the rest goes on below, as before
                             const auto td = Clock::now();
                             in_prompt_read = true;
-                            if (piped) {   // one window per active group, then nothing in flight before the next piece
-                                pyr::PipedRound round(pg.size());
-                                round.start([&](int gi) { return group_active(gi); });
-                                for (bool over = !round.owes_any(); !over;) {
-                                    if (!pump(true)) {
-                                        in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
-                                        return false;
-                                    }
-                                    over = round.after_pump([&](int gi) { return pg[(size_t) gi].inflight; },
-                                                            [&](int gi) { return group_active(gi); }, pipe_inflight());
-                                }
-                                if (!pipe_drain()) {
-                                    in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
-                                    return false;
-                                }
-                                if (round.stuck) ++py_stuck;
-                            } else if (!batch_step()) {
+                            if (!batch_step()) {
                                 in_prompt_read = false; batch_fatal = true; e = "a batch window failed";
                                 return false;
                             }
@@ -24745,89 +22814,23 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                                 std::fflush(stderr);
                             }
                         }
-                        if (py_rounds > 0 || py_stuck > 0)   // (a read of one piece had no step to report)
+                        if (py_rounds > 0)   // (a read of one piece had no step to report)
                             std::fprintf(stderr, "strata batch: prefill yield (%lld-token pieces%s): read %lld tokens in %lld "
-                                                 "pieces in %.0f ms; %lld decode steps between them (%.0f ms%s%s)\n",
+                                                 "pieces in %.0f ms; %lld decode steps between them (%.0f ms)\n",
                                          (long long) py_piece, py_exact ? ", exact" : "", (long long) (q - py_a),
                                          (long long) py_pieces,
                                          std::chrono::duration<double, std::milli>(Clock::now() - py_t0).count(),
-                                         (long long) py_rounds, py_dec_ms,
-                                         piped ? (", " + std::to_string((long long) (pipe_rows - py_rows0)) + " rows").c_str()
-                                               : "",
-                                         py_stuck > 0 ? (", " + std::to_string((long long) py_stuck) +
-                                                         " rounds where a group could not start").c_str()
-                                                      : "");
+                                         (long long) py_rounds, py_dec_ms);
                         if (q >= b0) return true;
                         a0 = q;   // no writer decodes any more: the rest of the read goes on below, as before
                     }
                 }
-                // Opt-in (#1906): on the pipelined slot groups a read goes in pieces of STRATA_PIPED_READ_PIECE tokens
-                // (whole chunks).  A piece's end has the pipeline drained, so a waiting shorter request can take
-                // over there (BYIELD); with slots decoding, the groups then decode through the pipeline (pump) for
-                // STRATA_BATCH_DECODE_SHARE x the piece's time, capped / floored by STRATA_PIPED_DECODE_MAX_MS /
-                // _MIN_MS, and are drained (pipe_drain) before the next piece, as before any read.  Unset: one run.
-                static const int64_t pr_piece = [] {
-                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPED_READ_PIECE");
-                    return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
-                }();
-                static const double pr_cap = [] {
-                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPED_DECODE_MAX_MS");
-                    return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
-                }();
-                static const double pr_floor = [] {
-                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPED_DECODE_MIN_MS");
-                    return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
-                }();
-                const bool pr_on = piped && pr_piece > 0;
                 auto piece_now = [&]() -> int64_t {
-                    return pr_on ? strata::program::piped_read_piece(pr_piece, C)
-                                 : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
-                                                                     yield_chunks);
+                    return strata::program::batch_read_piece(o.batch > 0, false, false, batch_on(), C, yield_chunks);
                 };
-                // the slots decode through the pipeline for budget_ms, drained before the next read
-                auto piped_decode = [&](double budget_ms, std::string& err) -> bool {
-                    const auto td = Clock::now();
-                    in_prompt_read = true;
-                    do {
-                        if (!pump(true)) {
-                            in_prompt_read = false; batch_fatal = true; err = "a pipelined batch window failed";
-                            return false;
-                        }
-                    } while (batch_on() &&
-                             std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget_ms);
-                    if (!pipe_drain()) {
-                        in_prompt_read = false; batch_fatal = true; err = "a pipelined batch window failed";
-                        return false;
-                    }
-                    in_prompt_read = false;
-                    ++il_parts;
-                    il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
-                    return true;
-                };
-                // prompts arriving back to back: one decode budget before a read that follows a piecewise read
-                static Clock::time_point pr_prev_end{};
-                static bool pr_have_prev = false;
-                static double pr_prev_piece_ms = 0.0;   // the previous read's last full piece
-                if (pr_on) {
-                    const double lead =
-                        pr_prev_piece_ms > 0.0
-                            ? strata::program::piped_decode_budget_ms(pr_prev_piece_ms, decode_share, pr_cap, pr_floor)
-                            : (pr_cap > 0.0 ? pr_cap : std::max(pr_floor, 200.0));
-                    const double since =
-                        pr_have_prev ? std::chrono::duration<double, std::milli>(Clock::now() - pr_prev_end).count()
-                                     : -1.0;
-                    if (strata::program::piped_read_lead_in(true, batch_on(), since, lead)) {
-                        const int64_t rows0 = pipe_rows;
-                        const auto tl = Clock::now();
-                        if (!piped_decode(lead, e)) return false;
-                        std::fprintf(stderr, "strata batch: a read right after a read: the slots decoded %lld rows in "
-                                             "%.0f ms first\n", (long long) (pipe_rows - rows0),
-                                     std::chrono::duration<double, std::milli>(Clock::now() - tl).count());
-                    }
-                }
                 int64_t piece = piece_now();
                 if (piece <= 0) return prepare_piece(a0, b0, false) && run(a0, b0);
-                const bool itl_on = itl_eligible && !pr_on && !planned;
+                const bool itl_on = itl_eligible && !planned;
                 int64_t itl_pieces = 0, itl_min_seen = 0;
                 auto piece_for = [&]() -> int64_t {
                     return itl_on ? itl_cap_chunk(piece) : piece;
@@ -24839,7 +22842,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     const auto tq = Clock::now();
                     if (!run_conc(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
-                    if (pr_on && r < b0) pr_prev_piece_ms = piece_ms;
                     const int64_t piece_tokens = r - q;
                     if (itl_on && piece_ms > 0.0 && piece_tokens == pc) {
                         const double rate = 1000.0 * (double) piece_tokens / piece_ms;
@@ -24874,25 +22876,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         }
                     }
                     if (ys >= 0 && give_way(ys, q, e)) return false;
-                    // (on the pipelined path a piece's end has the pipeline drained - nothing runs during a piece and
-                    // every decode budget ends in pipe_drain - so the part read can give way there as off the pipeline)
-                    if (pr_on) {   // the pipelined pieces: the slots decode through the pipeline, then it is drained
-                        if (!batch_on()) {
-                            std::fprintf(stderr, "strata batch: piped read %lld tokens in %.0f ms (to %lld of %lld)\n",
-                                         (long long) piece_tokens, piece_ms, (long long) q, (long long) n);
-                            continue;
-                        }
-                        const double budget =
-                            strata::program::piped_decode_budget_ms(piece_ms, decode_share, pr_cap, pr_floor);
-                        const int64_t rows0 = pipe_rows;
-                        const auto td = Clock::now();
-                        if (!piped_decode(budget, e)) return false;
-                        std::fprintf(stderr, "strata batch: piped read %lld tokens in %.0f ms (to %lld of %lld), "
-                                             "then the slots decoded %lld rows in %.0f ms\n", (long long) piece_tokens,
-                                     piece_ms, (long long) q, (long long) n, (long long) (pipe_rows - rows0),
-                                     std::chrono::duration<double, std::milli>(Clock::now() - td).count());
-                        continue;
-                    }
                     static const bool decode_share_explicit = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DECODE_SHARE") != nullptr;
                     if (decode_share <= 0.0 || !batch_on() || (last_conc_green && !decode_share_explicit) || !slot_kv_fits_active()) continue;
                     const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
@@ -24910,7 +22893,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         std::fflush(stderr);
                     }
                 }
-                if (pr_on) { pr_prev_end = Clock::now(); pr_have_prev = true; }   // for the next read's lead-in
                 if (itl_pieces > 0)
                     std::fprintf(stderr, "strata batch: %lld busy pieces (smallest %lld tokens, chunk %lld) for a read of %lld tokens\n",
                                  (long long) itl_pieces, (long long) itl_min_seen, (long long) piece, (long long) (b0 - a0));
@@ -24994,7 +22976,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             const bool kqp_coalesce_stacked = strata::core::kqp_parallel_coalesce_bgen_stacked();
             if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
                 req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && req_bias.empty() && req_sp.greedy &&
-                hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 &&
+                hist_n == 0 && !batch_df2 &&
                 !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
                 o.peer_device < 0 && co_set.empty() && resume == 0 && !ss.shared_kv && o.prefill_chunk > 0 &&
                 mrope_identity && n >= 2 && (kqp_coalesce_stacked || (n - 1 > req_short_read)) &&
@@ -25286,7 +23268,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         }
                         std::fprintf(stderr, "strata batch: auto-coalesced %d BGEN prompts (%lld tokens) in %.1f ms prefill + %.1f ms batched 1st-tok (0 copies)\n",
                                      K, (long long) total_pf_toks, pf_ms, dec_ms);
-                        adm_drain_ms = 0.0;
                         admit_slot = -1;
                         continue;
                     }
@@ -25406,11 +23387,8 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 if (host_res.empty() || !pending.empty() ||
                     std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))
                     return -1;
-                int mt = strata::kernels::kVerifyMaxT;
-                for (int k = 0; k < n_pipe; ++k) {
-                    if (!stage_verifier(k).ar_live()) return -1;
-                    mt = std::min(mt, stage_verifier(k).max_t());
-                }
+                if (!ver.ar_live()) return -1;
+                int mt = std::min<int>(strata::kernels::kVerifyMaxT, ver.max_t());
                 if (batch_direct_slot)
                     mt = std::min(mt, strata::program::batch_direct_slot::direct_window_cap(
                                           S, ver.max_t(), (int) strata::kernels::kVerifyMaxT,
@@ -28299,29 +26277,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                             }
                         }
                     }
-                    if (plk) {
-                        // STRATA_PIPED_LOOKUP: the slot's lookup history is its tokens and the token its next window feeds.
-                        // The admission read this prompt on the solo path, whose lookup holds exactly that (the prompt,
-                        // then every token it emitted): the two change places, and the solo path resets its own at its
-                        // next request.  Anything else (no lookup on that path, a prompt it did not index): built here.
-                        strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) admit_slot];
-                        const std::vector<int32_t>& h = sfx.history();
-                        if (h.size() == sl.ids.size() + 1 && h.back() == sl.x &&
-                            std::equal(sl.ids.end() - std::min<size_t>(sl.ids.size(), 64), sl.ids.end(),
-                                       h.end() - 1 - (std::ptrdiff_t) std::min<size_t>(sl.ids.size(), 64))) {
-                            std::swap(sx, sfx);
-                        } else {
-                            sx.reset();
-                            sx.append(sl.ids.data(), sl.ids.size());
-                            sx.set_prompt_len(sl.ids.size());
-                            sx.append(sl.x);
-                        }
-                        sl.lk_at = -1;
-                        sl.lk_n = 0;
-                        sl.w_n = 0;
-                        sl.w_lk = false;
-                        sl.rounds = 0;
-                    }
                     sl.cvec = cvec_cached;
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
                     ConvCheckpoint* best = nullptr;
@@ -28435,7 +26390,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         std::fprintf(stderr, "strata trace: admission of slot %d: drain %.1f, prompt %.1f (read %.1f, "
                                              "windows %.1f, %d checkpoint(s) %.1f = sync %.1f + save %.1f + evict %.1f, "
                                              "rest %.1f), first window %.1f, slot copy %.1f, slot freed %.1f, "
-                                             "checkpoint copy %.1f%s\n", admit_slot, adm_drain_ms, prompt_ms,
+                                             "checkpoint copy %.1f%s\n", admit_slot, 0.0, prompt_ms,
                                      req_times.read_ms, req_times.windows_ms, req_times.ckpts, ck, req_times.sync_ms,
                                      req_times.save_ms, req_times.evict_ms,
                                      prompt_ms - req_times.read_ms - req_times.windows_ms - ck, decode_ms, span(tc0, tc1),
@@ -28475,11 +26430,6 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 }
                 if (clone_admission) publish_done();
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
-                if (trace && piped && cont) {
-                    rows_wait = "the admission";
-                    rows_wait_t = Clock::now();
-                }
-                adm_drain_ms = 0.0;
                 std::fflush(stdout);
                 admit_slot = -1;
                 direct_slot = -1;
