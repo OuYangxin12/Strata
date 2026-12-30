@@ -1,24 +1,28 @@
 # Lite 的真实请求路径
 
-当前导读对应 Lite 单卡分层规划裁剪后的代码。从 [main](../engine/src/program/generate.cpp#L3651) 起读。之前的 [完整分区表](GENERATE_LITE.md) 保留旧版行号，适合与历史版本对照。
+当前导读对应 Lite 单卡请求路径。从 [main](../engine/src/program/generate.cpp#L3562) 起读。之前的 [完整分区表](GENERATE_LITE.md) 保留旧版行号，适合与历史版本对照。
 
 | 阅读顺序 | 对象和位置 | 带着什么问题读 |
 |---|---|---|
-| 1 | [Options](../engine/src/program/generate.cpp#L797) 和 [参数解析](../engine/src/program/generate.cpp#L3814) | 启动选项来自哪里？为什么 --serve 收到 GEN 才有真实提示词？ |
-| 2 | [ModelGeometry](../engine/src/program/generate.cpp#L5405) | 编译时的形状怎样约束 GGUF 和执行器？ |
-| 3 | [FileExpertSource](../engine/src/program/generate.cpp#L8024) → [ExpertCache](../engine/src/program/generate.cpp#L8513) → [Drive](../engine/src/program/generate.cpp#L9726) | 专家在哪里？缓存未命中时由谁获取？ |
-| 4 | [服务作用域](../engine/src/program/generate.cpp#L12020) → [Verifier](../engine/src/program/generate.cpp#L13001) → [win_pool_fn](../engine/src/program/generate.cpp#L13616) | 单卡也用 drive_pool_multi。回调和传给它的对象必须匹配 |
-| 5 | [adapt_tick](../engine/src/program/generate.cpp#L16240) 和 [StdinShared](../engine/src/program/generate.cpp#L16429) | 后台交换和 STOP 怎样跨越计算步骤？ |
-| 6 | [READY](../engine/src/program/generate.cpp#L16870) → [请求循环](../engine/src/program/generate.cpp#L21433) → [GEN](../engine/src/program/generate.cpp#L21901) | 哪些变量由同一进程复用？哪些在下一条请求重建？ |
-| 7 | [sp.run](../engine/src/program/generate.cpp#L25239) → [Prefill::run](../engine/src/prefill/prefill.cpp#L13629) | q 和 r 限定哪段输入？前缀复用和长输入分块为什么会改变执行路径？ |
-| 8 | [Decode 循环](../engine/src/program/generate.cpp#L28470) → [ver.run](../engine/src/program/generate.cpp#L29172) → [Verifier::run](../engine/src/core/verify.cpp#L6666) | 为什么无 MTP 的请求也要调用验证器？ |
-| 9 | [emit_token](../engine/src/program/generate.cpp#L29433) → [DONE](../engine/src/program/generate.cpp#L30081) → [统计](../engine/src/program/generate.cpp#L30479) | 怎样核对输出 ID、结束原因和耗时？ |
+| 1 | [Options](../engine/src/program/generate.cpp#L788) 和 [参数解析](../engine/src/program/generate.cpp#L3725) | 启动选项来自哪里？为什么 --serve 收到 GEN 才有真实提示词？ |
+| 2 | [ModelGeometry](../engine/src/program/generate.cpp#L5315) | 编译时的形状怎样约束 GGUF 和执行器？ |
+| 3 | [FileExpertSource](../engine/src/program/generate.cpp#L7922) → [ExpertCache](../engine/src/program/generate.cpp#L8409) → [Drive](../engine/src/program/generate.cpp#L9615) | 专家在哪里？缓存未命中时由谁获取？ |
+| 4 | [服务作用域](../engine/src/program/generate.cpp#L11787) → [Verifier](../engine/src/program/generate.cpp#L12717) → [win_pool_fn](../engine/src/program/generate.cpp#L12956) | 单卡也用 drive_pool_multi。回调和传给它的对象必须匹配 |
+| 5 | [adapt_tick](../engine/src/program/generate.cpp#L15361) 和 [StdinShared](../engine/src/program/generate.cpp#L15488) | 后台交换和 STOP 怎样跨越计算步骤？ |
+| 6 | [READY](../engine/src/program/generate.cpp#L15929) → [请求循环](../engine/src/program/generate.cpp#L20489) → [GEN](../engine/src/program/generate.cpp#L20957) | 哪些变量由同一进程复用？哪些在下一条请求重建？ |
+| 7 | [sp.run](../engine/src/program/generate.cpp#L24121) → [Prefill::run](../engine/src/prefill/prefill.cpp#L13629) | q 和 r 限定哪段输入？前缀复用和长输入分块为什么会改变执行路径？ |
+| 8 | [Decode 循环](../engine/src/program/generate.cpp#L26507) → [ver.run](../engine/src/program/generate.cpp#L27200) → [Verifier::run](../engine/src/core/verify.cpp#L6666) | 为什么无 MTP 的请求也要调用验证器？ |
+| 9 | [emit_token](../engine/src/program/generate.cpp#L27461) → [DONE](../engine/src/program/generate.cpp#L28092) → [统计](../engine/src/program/generate.cpp#L28490) | 怎样核对输出 ID、结束原因和耗时？ |
 
 ## 单卡执行
 
 全部层在主 GPU 上执行。省略 `--layer-split` 或传 `--layer-split auto` 都使用这一布局，即使系统能看到多张卡。指定分层位置或传入非空 `--split-device` 会在模型加载前返回 2，包括同卡分段。旧配置中的 `--split-skip-if-fits` 和权重分段裁剪开关不再影响布局。
 
-入口从 32,494 行减至 30,721 行。启动时不再搜索分层位置、装载其他阶段的权重或分配它们的专家缓存。请求处理代码仍保留部分阶段接口。独立的辅助卡专家缓存选项仍可用。普通解码和投机解码继续共用 Verifier。
+启动阶段删除分层规划后，入口从 32,494 行减至 30,721 行。请求阶段去掉跨卡传递和奇偶窗口流水线后，入口为 28,729 行。旧配置可以继续传 `--pipeline-windows`，正值会触发提示，执行时保持关闭。独立的辅助卡专家缓存和批处理仍保留。
+
+- Prefill 从主卡专家缓存尾部借用空间，在验证窗口运行前归还。
+- 普通解码和投机解码共用一个 Verifier。MTP 读取该验证器的输出，DFlash2 直接读取它保存的中间层数据。专家池的普通回调和窗口不变算术回调都接收同一个 Drive。
+- 异步专家换入按批次复制。复制事件完成后才更新该批次的驻留表。CPU 测试 `lite_cache_test` 检查分批范围和借用槽数。实际复制顺序和输出仍需 GPU 回放验证。
 
 ## 历史工作记录（单卡裁剪前）
 
