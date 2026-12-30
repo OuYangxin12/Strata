@@ -450,6 +450,10 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(lite_draft_test PRIVATE strata_spec)
   add_test(NAME lite_draft_test COMMAND lite_draft_test)
 
+  add_executable(request_options_test tests/program/request_options_test.cpp)
+  target_include_directories(request_options_test PRIVATE "${_eng}/include")
+  add_test(NAME request_options_test COMMAND request_options_test)
+
   add_executable(lite_decode_test tests/program/lite_decode_test.cpp)
   target_include_directories(lite_decode_test PRIVATE "${_eng}/include")
   add_test(NAME lite_decode_test COMMAND lite_decode_test)

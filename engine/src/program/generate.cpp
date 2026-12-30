@@ -46,6 +46,7 @@
 #include "strata/core/swarm_mtp.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/decode_window.hpp"
+#include "strata/program/request_options.hpp"
 #include "strata/program/draft_selection.hpp"
 #include "strata/program/adaptive_range.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -19599,167 +19600,50 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             strata::core::SharedKvMainUse request_main(main_ss_in_use);
             char* endp = bgen_rewritten ? bgen_tail : nullptr;
             const long long max_new = bgen_rewritten ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
-            // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
-            // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
-            // only).  Absent keys keep today's behavior: greedy, no penalties.
-            float req_temperature = 0.0f, req_top_p = 1.0f;
-            int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
-            unsigned long long req_seed = 0;
-            float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
-            int req_penalty_last_n = 0;
-            long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
-            std::string req_bias_text;
-            bool req_bias_present = false;
-            int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
-            // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
-            // -1 (absent) = no LP lines, so a server that never asks sees today's output.
-            int req_logprobs = -1;
-            // allowed=a,b,c: with logprobs, print only these token ids (renormalized server-side).
-            std::vector<int32_t> req_allowed;
-            // ckpt=0: a one-shot call whose turn no later request extends.  No checkpoint at its last turn boundary
-            // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
-            // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
-            // when that reaches --prompt-cache-root.  Absent = checkpointed as before.
-            int req_ckpt = 1;
-            // prefill=1 (with max_new 0): split serving.  Read the prompt as a request would, up to the place where the first
-            // verify window starts (the session holds n - 1 tokens, exactly what a next turn that continues it needs), and
-            // stop: no token is made.  A SAVE after it is the hand-over to another engine (docs/SPLIT_SERVE.md).
-            bool req_prefill_only = false;
-            // pin=N: the first N prompt tokens are a shared read-only prefix (a long document that many short queries
-            // follow).  The prompt is read in two parts at N, the checkpoint there is PINNED (retention never evicts it,
-            // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
-            // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
-            int64_t req_pin = 0;
-            bool req_mask = false;   // mask=1: serve/constrain.py answers MQ before every window (token_mask.hpp)
-            // hold=N:ID (the server's thinking budget, GEN only): end the request after N emitted tokens unless token ID
-            // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
-            // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
-            long long req_hold_n = -1, req_hold_id = -1;
-            // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
-            // the missed experts and the draft-probability floor, for this request only
-            double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
-            std::string req_draft;   // draft=mtp|dflash2 (--draft auto): which drafter this request uses
-            bool req_min_p_set = false;
-            double req_pipe = -1.0;   // --prefill-pipe for this request (setup's calibration of a layer split)
-            int req_aux_cpus = -1;   // aux_cpus=0|1: --aux-cpus for this request (-1 = the start-up value)
-            // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash),
-            // in prompt order.  With them the conversation cache matches a picture by its key and grid, not by its
-            // embedding floats, so a picture encoded again with other bits still matches.  Absent: the embeddings' hash.
-            std::vector<uint64_t> req_img_keys;
-            bool req_pcie_set = false;   // the request names its own share (the measured one holds meanwhile)
-            if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
-                                     // embedding file path is the first token without an =
-                for (;;) {
-                    while (*endp == ' ') ++endp;
-                    const char* start = endp;
-                    while (*endp != '\0' && *endp != ' ') ++endp;
-                    if (endp == start) break;
-                    const std::string tok(start, (size_t) (endp - start));
-                    const size_t eq = tok.find('=');
-                    if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
-                    const std::string key = tok.substr(0, eq);
-                    const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
-                    if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
-                    else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
-                    else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
-                    else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
-                    else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
-                    else if (key == "hold") {
-                        char* he = nullptr;
-                        const long long hn = std::strtoll(tok.c_str() + eq + 1, &he, 10);
-                        if (he != nullptr && *he == ':' && hn > 0) {
-                            char* ie = nullptr;
-                            const long long hid = std::strtoll(he + 1, &ie, 10);
-                            if (ie != he + 1 && *ie == '\0' && hid >= 0) { req_hold_n = hn; req_hold_id = hid; }
-                        }
-                    }
-                    else if (key == "temperature") req_temperature = fv;
-                    else if (key == "top_p") req_top_p = fv;
-                    else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "allowed") {
-                        const std::string csv = tok.substr(eq + 1);
-                        size_t p = 0;
-                        while (p < csv.size()) {
-                            const size_t c = csv.find(",", p);
-                            const std::string one = csv.substr(p, c == std::string::npos ? std::string::npos : c - p);
-                            if (!one.empty()) req_allowed.push_back((int32_t) std::atoi(one.c_str()));
-                            if (c == std::string::npos) break;
-                            p = c + 1;
-                        }
-                    }
-                    else if (key == "min_p") req_min_p = fv;
-                    else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "penalty_repeat") req_penalty_repeat = fv;
-                    else if (key == "penalty_freq") req_penalty_freq = fv;
-                    else if (key == "penalty_present") req_penalty_present = fv;
-                    else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
-                    else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
-                    else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
-                    else if (key == "draft") req_draft = tok.substr(eq + 1);
-                    else if (key == "mask") req_mask = std::atoi(tok.c_str() + eq + 1) != 0;
-                    else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
-                    else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
-                    else if (key == "slot_read") continue;   // Accepted for compatibility with pipelined servers.
-                    else if (key == "img_keys") {
-                        req_img_keys.clear();
-                        const char* q = tok.c_str() + eq + 1;
-                        while (*q != '\0') {
-                            char* qe = nullptr;
-                            const unsigned long long v = std::strtoull(q, &qe, 16);
-                            if (qe == q) { req_img_keys.clear(); break; }
-                            req_img_keys.push_back((uint64_t) v);
-                            q = *qe == ',' ? qe + 1 : qe;
-                            if (*qe != ',' && *qe != '\0') { req_img_keys.clear(); break; }
-                        }
-                    }
-                    // unknown keys are skipped: the ids start at the first token without '='
-                }
-            }
-            strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
-            if (reference_slots && req_pcie_frac != 1.0) {
+            auto [request, payload] = strata::program::parse_request_options(endp, o.pcie_frac, o.spec_min_p);
+            strata::prefill::Prefill::set_pipe_request(request.pipe);   // every request sets it: none carries over
+            if (reference_slots && request.pcie_frac != 1.0) {
                 std::printf("ERR reference placement requires pcie_frac=1\n");
                 continue;
             }
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
             std::string bias_error;
-            if (req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error)) {
+            if (request.bias_present && !strata::core::parse_logit_bias(request.bias_text, (int) n_vocab, req_bias, bias_error)) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
             }
-            if (linear_on && !(req_temperature <= 0.0f)) {
+            if (linear_on && !(request.temperature <= 0.0f)) {
                 std::printf("ERR linear requires greedy decoding\n");
                 continue;
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
                 strata::kernels::SamplerParams s;
-                s.greedy = req_temperature <= 0.0f;
-                s.temperature = req_temperature;
-                s.top_p = req_top_p;
-                s.top_k = req_top_k;
-                s.seed = req_seed ? req_seed
+                s.greedy = request.temperature <= 0.0f;
+                s.temperature = request.temperature;
+                s.top_p = request.top_p;
+                s.top_k = request.top_k;
+                s.seed = request.seed ? request.seed
                                   : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
-                s.min_p = std::clamp(req_min_p, 0.0f, 1.0f);
-                s.penalty_last_n = std::max(req_penalty_last_n, 0);
-                s.penalty_repeat = req_penalty_repeat;
-                s.penalty_freq = req_penalty_freq;
-                s.penalty_present = req_penalty_present;
+                s.min_p = std::clamp(request.min_p, 0.0f, 1.0f);
+                s.penalty_last_n = std::max(request.penalty_last_n, 0);
+                s.penalty_repeat = request.penalty_repeat;
+                s.penalty_freq = request.penalty_freq;
+                s.penalty_present = request.penalty_present;
                 s.counter = 0;
                 return s;
             };
             std::string emb_path;
-            if (geni && endp != nullptr) {
-                while (*endp == ' ') ++endp;
-                char* gap = std::strchr(endp, ' ');
-                if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
+            if (geni && payload != nullptr) {
+                while (*payload == ' ') ++payload;
+                const char* gap = std::strchr(payload, ' ');
+                if (gap != nullptr) { emb_path.assign(payload, (size_t) (gap - payload)); payload = gap; }
             }
             std::vector<int64_t> ids;
             std::string pe;
-            if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) || endp == nullptr ||
-                (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
+            if ((max_new < 1 && !(max_new == 0 && request.prefill_only)) || (request.prefill_only && max_new != 0) || payload == nullptr ||
+                (geni && emb_path.empty()) || !parse_i64_list(payload, ids, pe)) {
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
             }
@@ -19767,7 +19651,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
-                const std::string& d = !req_draft.empty() ? req_draft : o.draft_rule;
+                const std::string& d = !request.draft.empty() ? request.draft : o.draft_rule;
                 if (d == "mtp") req_df2 = false;
                 else if (d == "dflash2" || d == "df2") req_df2 = true;
                 else if (d == "learn") {   // what this kind of request (its first prompt tokens: the system prompt of the app) did best so far, with some exploring
@@ -19783,7 +19667,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         req_df2 = (r % every == every - 1) ? !df_better : df_better;
                     }
                 }
-                if (!req_df2 && !req_min_p_set && o.draft_mtp_min_p >= 0.0) req_spec_min_p = o.draft_mtp_min_p;
+                if (!req_df2 && !request.spec_min_p_set && o.draft_mtp_min_p >= 0.0) request.spec_min_p = o.draft_mtp_min_p;
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
                 S_mtp = req_df2 ? std::min(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
                 S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
@@ -19800,7 +19684,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 S_mtp = (n >= o.spec_long_ctx && S_mtp_uncapped > 2) ? 2 : S_mtp_uncapped;
                 mtp.set_max_drafts(S_mtp - 1);
             }
-            if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
+            if (request.prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
             }
@@ -19859,8 +19743,8 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         {   // what the conversation cache compares: a picture is its grid and its embeddings
                             const int64_t grid[3] = {im.n, im.nx, im.ny};
                             uint64_t h = fnv1a(grid, sizeof grid);
-                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
-                                h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
+                            if (request.img_keys.size() == imgs.size())   // #2228: the server's key for picture k
+                                h = fnv1a(&request.img_keys[k - 1], sizeof(uint64_t), h);
                             else
                                 h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                             req_imgs.push_back({i, h});
@@ -19942,7 +19826,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
-            const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+            const bool want_cvec = strata::kernels::cvec().loaded() ? request.cvec != 0 : true;
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
@@ -20536,8 +20420,8 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             bool pin_sibling = false;
-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
-                resume == req_pin && live_ok)
+            if (request.pin > 0 && request.ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
+                resume == request.pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
             // The live branch past this request's resume point is only the reply this prompt replaces: the request resumes from
@@ -21459,8 +21343,8 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             pp_t0 = r0;
             read_t0 = Clock::now();
             pp_check_anchor = resume;
-            pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
-            pp_tail_saved = reread_to > 0 || !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
+            pp_next_check = reread_to > 0 || !request.ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
+            pp_tail_saved = reread_to > 0 || !request.ckpt;   // ckpt=0 (#861): no tail checkpoint either
             {
                 std::lock_guard<std::mutex> lk(part_mu);
                 part_at.clear();
@@ -22938,24 +22822,24 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             }
             const bool gated_proposal = use_mtp && active_mtp().prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.batch == 0 && !multi_gpu && drive.d.remote_count == 0,
-                                      o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
-                                      req_spec_min_p);
+                                      o.lookup_chain, o.adapt_swaps, request.pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
+                                      request.spec_min_p);
             {   // aux_cpus=0|1: where the non-pool, non-host threads run for this request (-1 = the start-up --aux-cpus); moves
                 // threads only.  An enabled placement is swept at every request: it catches threads created since.
                 static const bool aux_start = strata::aux_cpus::enabled();
                 const bool was_on = strata::aux_cpus::enabled();
-                const bool want = req_aux_cpus < 0 ? aux_start : req_aux_cpus != 0;
+                const bool want = request.aux_cpus < 0 ? aux_start : request.aux_cpus != 0;
                 strata::aux_cpus::set_enabled(want);
                 if (want != was_on)
                     std::fprintf(stderr, "strata serve: aux cpus %s for this request%s\n", strata::aux_cpus::enabled() ? "ON" : "off",
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
-            ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
+            ver.pause_pcie_balance(request.pcie_set);   // the measured costs keep across requests
             constexpr bool req_loop_on = false;
             drive.d.pcie_num = (ver.device_hits_active() || (grow_tier && o.pcie_frac == 0.0)) ? 0
                              : (ver.device_pcie_fill_active(/*batch_rec=*/false, /*tree_rec=*/false, req_loop_on) ||
                                 ver.device_pcie_fill_active(/*batch_rec=*/true, /*tree_rec=*/false, req_loop_on)) ? 256
-                             : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+                             : std::max(0, std::min(256, (int) (request.pcie_frac * 256.0 + 0.5)));
             const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
             // #4590: the repeat / frequency / presence penalties count the tokens this reply has written, not the prompt's last
             // tokens (the prompt's own numbers and quoted answers were penalised, and a conversation whose last turn asks for
@@ -22975,7 +22859,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             //     layer-major Prefill::run_multi pass directly into bslot_ss[0][slot_i] + batched K-row 1st-tok verify.
             const bool kqp_coalesce_stacked = strata::core::kqp_parallel_coalesce_bgen_stacked();
             if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
-                req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && req_bias.empty() && req_sp.greedy &&
+                request.logprobs < 0 && request.pin == 0 && request.hold_n < 0 && req_bias.empty() && req_sp.greedy &&
                 hist_n == 0 && !batch_df2 &&
                 !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
                 o.peer_device < 0 && co_set.empty() && resume == 0 && !ss.shared_kv && o.prefill_chunk > 0 &&
@@ -23308,7 +23192,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             // (PR #65, code-martin.)  Only for a system prompt of --prompt-cache-root tokens or more: a small one
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
-            if (!req_ckpt) turn_at = -1;
+            if (!request.ckpt) turn_at = -1;
             int64_t root_at = -1;
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
@@ -23335,17 +23219,17 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 }
                 return found;
             };
-            if (req_pin > 0) {
-                if (o.prompt_cache < 3 || !req_ckpt)
-                    std::fprintf(stderr, "strata serve: pin=%lld ignored: %s\n", (long long) req_pin,
-                                 req_ckpt ? "it needs --prompt-cache 3 or more" : "ckpt=0 keeps no checkpoint");
-                else if (req_pin >= n - 1)
+            if (request.pin > 0) {
+                if (o.prompt_cache < 3 || !request.ckpt)
+                    std::fprintf(stderr, "strata serve: pin=%lld ignored: %s\n", (long long) request.pin,
+                                 request.ckpt ? "it needs --prompt-cache 3 or more" : "ckpt=0 keeps no checkpoint");
+                else if (request.pin >= n - 1)
                     std::fprintf(stderr, "strata serve: pin=%lld ignored: the prefix must be shorter than the prompt "
-                                 "(%lld tokens)\n", (long long) req_pin, (long long) n);
-                else if (req_pin > read_from) pin_at = req_pin;
-                else if (!pin_checkpoint(req_pin))
+                                 "(%lld tokens)\n", (long long) request.pin, (long long) n);
+                else if (request.pin > read_from) pin_at = request.pin;
+                else if (!pin_checkpoint(request.pin))
                     std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
-                                 "%lld)\n", (long long) req_pin, (long long) read_from);
+                                 "%lld)\n", (long long) request.pin, (long long) read_from);
             }
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
             if (pin_at >= 0) {
@@ -23694,12 +23578,12 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 auto& row = clone_admission ? pending_logits : scratch;
                 row.resize((size_t) v.vocab());
                 if (!v.copy_logits(t, row.data())) row.clear();
-                if (!clone_admission) print_lp_line(row, token, req_logprobs, req_allowed);
+                if (!clone_admission) print_lp_line(row, token, request.logprobs, request.allowed);
             };
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             DraftControl serving_control;
-            const bool spans=o.draft_adapter.enabled() && use_mtp && !use_df2 && req_temperature<=0 &&
-                req_logprobs<0 && !linear_on && !o.batch && S_mtp==4 &&
+            const bool spans=o.draft_adapter.enabled() && use_mtp && !use_df2 && request.temperature<=0 &&
+                request.logprobs<0 && !linear_on && !o.batch && S_mtp==4 &&
                 ((S_look==8 && o.lookup_sizes=="8") || (S_look==16 && o.lookup_sizes=="8,16")) &&
                 DS>=size_t(S_look) && WS>=size_t(S_look) &&
                 !o.lookup_chain && !gated_proposal &&
@@ -23797,11 +23681,11 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             // #4590: where the penalty window may start in `consumed` (see pen_prompt above): the end of the prompt without its
             // last token, which joins the window as the fed-back head `x`.
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
-            if (req_pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) req_pen_from);   // a continued request: its reply began earlier
+            if (request.pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) request.pen_from);   // a continued request: its reply began earlier
             const char* finish = "length";
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
-            bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
-            auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
+            bool hold_on = request.hold_n > 0 && request.hold_id >= 0;
+            auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, request.hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = ::strata::program::RuntimeConfig::value("STRATA_DECODE_TIMING") != nullptr;
@@ -23868,7 +23752,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             auto defer_df2 = [&](int a_) -> bool {
                 if (o.suffix_draft <= 0 || !req_df2 || (use_mtp && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false))) return false;
                 if (srv_sam_fast_skip_on && serve_ubtree_ready && req_sp.greedy && req_sp.temperature <= 0.0f &&
-                    hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
+                    hist_n == 0 && !req_sp.logit_bias && request.logprobs < 0 && fol == nullptr &&
                     (p + (int64_t) (a_ + 1) + 4 <= o.max_context)) {
                     if (sam_skip_cooldown > 0) {
                         --sam_skip_cooldown;
@@ -23910,10 +23794,10 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             strata::spec::TreePlan16 srv_tree16{};
             bool srv_have_tree = false;
             const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
-                                      hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
+                                      hist_n == 0 && !req_sp.logit_bias && request.logprobs < 0 && fol == nullptr &&
                                       strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true);
             const bool srv_ubtree_req = !batch_direct_slot && serve_ubtree_ready && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f &&
-                                        hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
+                                        hist_n == 0 && !req_sp.logit_bias && request.logprobs < 0 && fol == nullptr;
             const bool srv_hybrid_mtp = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
                                         strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false);
             const bool srv_mtp_2br = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
@@ -24509,7 +24393,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
+                    for (int t = 1; t < cap && (request.spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) request.spec_min_p); ++t) ++n_pf;
                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
                     auto pf = [&](int32_t tok) {
                         uint32_t rows16[strata::kernels::PLE_N_HEADS];
@@ -24631,9 +24515,9 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         }
                     }
                     emit_token(outv[(size_t) i]);
-                    if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
+                    if (hold_on && (int64_t) outv[(size_t) i] == request.hold_id) hold_on = false;
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
-                    if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i]);
+                    if (request.logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i]);
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) {
@@ -24878,7 +24762,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);   // held round times whose draws are all committed now
                     if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0,
-                                               first_window, room, S_mtp, (int) ver.vocab(), (float) req_spec_min_p,
+                                               first_window, room, S_mtp, (int) ver.vocab(), (float) request.spec_min_p,
                                                active_mtp().spec_q(), drafts.data(), dprob.data(), sbuf.data(), sfx_match, err)) {
                         std::printf("ERR %s\n", err.c_str()); return 1;
                     }
@@ -24894,7 +24778,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         .first_window = first_window,
                         .chain_rows = chain_rows,
                         .cap = S_mtp,
-                        .spec_min_p = req_spec_min_p,
+                        .spec_min_p = request.spec_min_p,
                         .draft_conf = o.draft_conf,
                         .dprob = dprob.data(),
                     }, merge_T);
@@ -24975,7 +24859,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 }
                 bool srv_round_tree = false;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (srv_ubtree_req && srv_have_tree && !req_mask && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
+                if (srv_ubtree_req && srv_have_tree && !request.mask && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
                     chain_n == 0 && !win_forced && srv_tree16.tok[0] == x) {
                     const int tree_rows = choose_tree_width(T, from_sfx, sfx_match, sam_fast_skip_round);
                     if (tree_rows >= 2) {
@@ -25025,7 +24909,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 gm_rows = 0;
                 const Clock::time_point mq0 = Clock::now();
                 int mq_asked = 1;
-                if (req_mask) {
+                if (request.mask) {
                     std::printf("MQ");
                     for (int i = 1; i < T; ++i) std::printf(" %d", (int) window[(size_t) i]);   // T == 1: a bare MQ
                     std::printf("\n");
@@ -25041,7 +24925,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     if (stop_req.load()) { finish = "cancel"; break; }
                     if (gm_on && T > gm_rows) T = gm_rows;   // 3-1/5: T = min(T_cand, rows)
                 }
-                if (req_mask && mask_stats) {   // 3-4
+                if (request.mask && mask_stats) {   // 3-4
                     ++mk_exch;
                     mk_asked += mq_asked;
                     mk_rows += gm_on ? gm_rows : 0;
@@ -25374,7 +25258,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         std::fprintf(stderr, "strata serve: STRATA_FOLLOW_LOGPOS: %s\n", fe.c_str());
                 }
                 const auto commit = decode::plan_commit(last_valid + 1, merged, outv.data(), produced_n, max_new,
-                                                        stop_bound, {hold_on, req_hold_n, req_hold_id}, is_eos);
+                                                        stop_bound, {hold_on, request.hold_n, request.hold_id}, is_eos);
                 const int a = commit.rows - 1;   // The anchor row is not a draft.
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
@@ -25471,7 +25355,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     draft_offered += T - 1;
                     draft_accepted += a;
                     if (linear_on) linear_gen.observe(T, a + 1);
-                    if (req_mask && mask_stats) mk_take += a + 1;   // 3-4: adopted tokens per mask window
+                    if (request.mask && mask_stats) mk_take += a + 1;   // 3-4: adopted tokens per mask window
                     if (a >= 0 && a <= 32) ++tr_hist[a];
                     if (a >= 7) { ++tr_b1_d7_hit; tr_b2_tok_acc += (a - 7); }
                 if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
@@ -25524,7 +25408,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 const GatedDraftLimit draft_limit(active_mtp(), gated_proposal, S_mtp, p + a + 1, o.max_context);
                 auto draft_mtp_only = [&]() -> bool {
                     if (!srv_mtp_tree) {
-                        return active_mtp().draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                        return active_mtp().draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) request.spec_min_p,
                                               nullptr, gated_proposal ? &generation : nullptr);
                     }
                     static const float mt_min_p = [] {
@@ -25535,7 +25419,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         const char* e = ::strata::program::RuntimeConfig::value("STRATA_R9700_Q4_MTP_TREE_STEPS");
                         return (e && e[0]) ? std::clamp(std::atoi(e), 1, 7) : 7;
                     }();
-                    const float eff_min_p = (req_spec_min_p > 0.0) ? (float) req_spec_min_p : mt_min_p;
+                    const float eff_min_p = (request.spec_min_p > 0.0) ? (float) request.spec_min_p : mt_min_p;
                     const Clock::time_point tb1_m = Clock::now();
                     active_mtp().set_max_drafts(mt_steps);
                     int mtp_got = 0;
@@ -25584,7 +25468,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
-                pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
+                pcie_auto_step(request.pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
                     adapt_thr.join();
@@ -25698,7 +25582,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
             }
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
-            if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
+            if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= request.hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
             if (use_df2 && r97_tdump.active()) r97_tdump.end_request();
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
@@ -25887,7 +25771,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 // (the checkpoints taken while reading it are still good)
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
-                live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+                live_ok = o.prompt_cache > 0 && request.ckpt;   // ckpt=0: nothing to continue or park (#830)
                 if (nf_hit || solo_mtp_oom_skip) live_ok = false;   // #879 / incomplete draft KV after pool pressure
                 if (live_ok) {
                     if (auto* mb = mtp_shared_binding()) {
@@ -25896,7 +25780,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                             live_ok = false;
                     }
                 }
-            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
+            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && request.ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
@@ -26102,7 +25986,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                         pending_capture.scores.clear();
                     }
                     std::printf("T %d\n", (int) pending_token);
-                    if (req_logprobs >= 0) print_lp_line(pending_logits, pending_token, req_logprobs, req_allowed);
+                    if (request.logprobs >= 0) print_lp_line(pending_logits, pending_token, request.logprobs, request.allowed);
                 }
                 if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
                 std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
@@ -26122,7 +26006,7 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
                 const auto eplan = strata::program::batch_direct_slot::plan_egress(
-                    batch_direct_slot, true, cont, cancelled, nf_hit, o.prompt_cache > 0, req_ckpt != 0,
+                    batch_direct_slot, true, cont, cancelled, nf_hit, o.prompt_cache > 0, request.ckpt != 0,
                     !live_imgs.empty());
                 const auto tc0 = Clock::now();
                 if (cont && !eplan.skip_park_slot) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
@@ -26180,14 +26064,14 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                     sl.p = p;
                     sl.produced = 1;
                     sl.max_new = admit_max_new;
-                    sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);   // the thinking budget goes on in the slot's windows (hold_on: the first token was not ID)
+                    sl.hold = strata::core::slot_hold_from(request.hold_n, request.hold_id, hold_on);   // the thinking budget goes on in the slot's windows (hold_on: the first token was not ID)
                     sl.t0 = Clock::now();
                     sl.ids = live;
                     {   // the penalty window of the slot's decode: the reply, from the last prompt token (the first window fed it), as the solo loop counts it
                         const bool slot_pen = req_sp.penalty_last_n > 0 && (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);
                         sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from(live.size() > 0 ? live.size() - 1 : 0, pen_prompt);
-                        if (req_pen_from >= 0 && !pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);   // a continued request (prompt + what it generated): the reply began earlier
+                        if (request.pen_from >= 0 && !pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, request.pen_from);   // a continued request (prompt + what it generated): the reply began earlier
                     }
 #if defined(STRATA_HAVE_DFLASH2)
                     if (batch_df2) {
@@ -26437,14 +26321,14 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
                 BSlot& dsl = bs[(size_t) direct_slot];
                 if (!(yielded_at >= 0 && yielded_slot == direct_slot)) {
                     const auto eplan = strata::program::batch_direct_slot::plan_egress(
-                        true, false, false, cancelled, nf_hit, o.prompt_cache > 0, req_ckpt != 0, !live_imgs.empty());
+                        true, false, false, cancelled, nf_hit, o.prompt_cache > 0, request.ckpt != 0, !live_imgs.empty());
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : dsl.checks) ckpt_pool.give(std::move(c));
                     dsl.checks.clear();
                     dsl.active = false;
                     dsl.partial = false;
                     const bool keep_cancelled = cancelled && !nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 &&
-                                                req_ckpt && live_imgs.empty() && !live.empty();
+                                                request.ckpt && live_imgs.empty() && !live.empty();
                     if ((eplan.keep_cached_on_end || keep_cancelled) && !live.empty()) {
                         dsl.ids = live;
                         dsl.cached = true;
