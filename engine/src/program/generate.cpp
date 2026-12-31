@@ -5897,9 +5897,18 @@ struct LoadedModel {
     strata::core::WeightTable& weights;
 };
 
-static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cuda_provider::DeviceProviders& cuda_providers,
-                              const strata::execution::RuntimePolicy& resolved_policy, DraftMethod draft_method,
-                              LoadedModel model, int argc, char** argv);
+// Borrow process-wide settings for the lifetime of the loaded model.
+// The original command line also identifies the draft cost cache.
+struct ServerLaunch {
+    const DevicePlan& devices;
+    strata::cuda_provider::DeviceProviders& providers;
+    const strata::execution::RuntimePolicy& policy;
+    DraftMethod draft;
+    int argc;
+    char** argv;
+};
+
+static int serve_loaded_model(Options& o, const ServerLaunch& launch, LoadedModel model);
 
 // Own policy bindings and loaded weights until the final request has drained.
 // Device providers and registered embeddings must keep stable addresses.
@@ -5972,8 +5981,8 @@ static int run_lite_server(Options& o, bool rtx30_lazy_mod, int argc, char** arg
     strata::core::NativeDense native_dense;
     if (!load_model_weights(o, g, std::move(*skip), wt, native_dense)) return 1;
     configure_layer_kernels(o);
-    return serve_loaded_model(o, *devices, cuda_providers, *policy, {linear_source, linear_mode},
-                              {*metadata, rope_cfg, wt}, argc, argv);
+    const ServerLaunch launch{*devices, cuda_providers, *policy, {linear_source, linear_mode}, argc, argv};
+    return serve_loaded_model(o, launch, {*metadata, rope_cfg, wt});
 }
 
 // Session PLE bindings borrow this table and the host embedding buffer.
@@ -6839,17 +6848,88 @@ static void apply_kv_residency(Options& o, const kv_spill::AutoKvSpillInput& ki,
     }
 }
 
-// Build the per-session cache and verifier around the loaded model, then serve
-// stdin commands. The caller retains all process-wide registrations.
-static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cuda_provider::DeviceProviders& cuda_providers,
-                              const strata::execution::RuntimePolicy& resolved_policy, DraftMethod draft_method,
-                              LoadedModel model, int argc, char** argv) {
+// Keep the addresses captured by the session valid until all request handlers
+// have returned. The reader stops before the stream partition is released.
+struct SessionResources {
+    PositionTable positions;
+    ControlVectorInfo control;
+    strata::core::SessionState state;
+    SessionStreams streams;
+    strata::core::Doorbell doorbell;
+    PleStorage ple;
+    float* parts = nullptr;
+};
+
+// Account for dedicated prompt buffers before the KV residency probe.
+// Borrowed buffers share the expert cache instead.
+struct PromptBudget {
+    bool borrow;
+    int64_t reserve_mib;
+};
+
+static PromptBudget plan_prompt_buffers(const Options& o) {
+    const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+    if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
+    return {borrow, o.prefill_chunk > 0 && !borrow ? 160 + (o.prefill_chunk * 680) / 1024 : 0};
+}
+
+// Run the complete residency probe on the primary device. Restore the caller's
+// current device before allocating session memory.
+static void configure_session_capacity(Options& o, const LoadedModel& model, int primary_device,
+                                       const PromptBudget& prompt) {
+    const strata::core::OnDevice on(primary_device);
+    const auto capacity = estimate_kv_capacity(o, model, primary_device, prompt.reserve_mib);
+    const auto residency = plan_kv_residency(o, model.metadata, capacity);
+    apply_kv_residency(o, capacity, residency);
+}
+
+static int run_session(Options& o, const ServerLaunch& launch, LoadedModel model, SessionResources& resources,
+                       const DraftVocabulary& vocabulary, ExpertRanking& ranking, PromptBudget prompt);
+
+// Prepare the buffers that graph capture will reference, then plan the memory
+// shared by the prompt, experts and KV cache. Runtime bindings stay with launch.
+static int serve_loaded_model(Options& o, const ServerLaunch& launch, LoadedModel model) {
+    const auto& geometry = model.metadata.geometry;
+    const int primary = launch.devices.primary;
+    SessionResources resources;
+    if (!initialize_positions(o, resources.positions)) return 1;
+    strata::kernels::ple_set_native_postops(o.native_ple_postops);
+    const auto control = prepare_control_vector(o, geometry);
+    if (!control) return 2;
+    resources.control = *control;
+
+    if (!initialize_streams(o, primary, resources.streams)) return 1;
+    if (!initialize_session_buffers(o, model, resources.state, resources.doorbell,
+                                    resources.ple, resources.parts)) return 1;
+
+    strata::core::Verifier::set_commit_async(true);
+    const char* split = std::getenv("STRATA_SPLIT_COMMIT_ASYNC");
+    strata::core::Verifier::set_split_commit_async(split && split[0] == '1' && o.batch <= 0);
+    const auto vocabulary = prepare_draft_vocabulary(o);
+    if (!vocabulary) return 2;
+    if (o.pipeline_requested)
+        std::fprintf(stderr, "strata: Lite ignores --pipeline-windows on one GPU\n");
+
+    const char* executable = launch.argc > 0 && launch.argv[0] ? launch.argv[0] : "";
+    auto ranking = load_expert_ranking(o, geometry, primary, executable);
+    if (!ranking) return 1;
+    const auto prompt = plan_prompt_buffers(o);
+    configure_session_capacity(o, model, primary, prompt);
+    return run_session(o, launch, model, resources, *vocabulary, *ranking, prompt);
+}
+
+// Allocate the sessions, populate the expert cache and bind the verifier
+// before accepting commands. All borrowed storage outlives the service loop.
+static int run_session(Options& o, const ServerLaunch& launch, LoadedModel model, SessionResources& resources,
+                       const DraftVocabulary& vocabulary, ExpertRanking& ranking, PromptBudget prompt) {
+    const auto& devices = launch.devices;
+    const auto& resolved_policy = launch.policy;
     auto& g = model.metadata.geometry;
     auto& K = model.metadata.experts_per_token;
     const auto& rope_cfg = model.rope;
     auto& wt = model.weights;
-    const auto linear_mode = draft_method.mode;
-    const char* linear_source = draft_method.source;
+    const auto linear_mode = launch.draft.mode;
+    const char* linear_source = launch.draft.source;
     const bool linear_on = linear_mode != strata::spec::linear::Mode::off;
     const int reference_slots = resolved_policy.memory.reference_slots;
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
@@ -6865,69 +6945,29 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
         const char* e = ::strata::program::RuntimeConfig::value("STRATA_PCIE_BALANCE");
         return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
     };
-    PositionTable positions;
-    if (!initialize_positions(o, positions)) return 1;
-    strata::kernels::ple_set_native_postops(o.native_ple_postops);
-    const auto control = prepare_control_vector(o, g);
-    if (!control) return 2;
-
-    strata::core::SessionState ss;
-    SessionStreams streams;
-    if (!initialize_streams(o, primary_device, streams)) return 1;
-    strata::core::Doorbell db;
-    PleStorage ple;
-    float* d_parts = nullptr;
-    if (!initialize_session_buffers(o, model, ss, db, ple, d_parts)) return 1;
-
+    auto& [positions, control, ss, streams, db, ple, d_parts] = resources;
     void* sbuf = nullptr;
     void* const main_cs = (void*) streams.main;
     auto& ple_table = ple.table;
     bool& ple_lock_by_policy = ple.locked_by_policy;
-    // STRATA_SPLIT_COMMIT_ASYNC=1 (opt-in): a layer split commits without the host wait too, as one GPU does.  Each
-    // stage's commit runs on its own stream ahead of its next window, and every wait_commit below waits for all the
-    // stages.  Not with --batch (its admissions and the concurrent prompt read are not covered); STRATA_COMMIT_SYNC=1
-    // still makes every commit wait
-    {
-        const char* v = std::getenv("STRATA_SPLIT_COMMIT_ASYNC");
-        const bool split_async = v != nullptr && v[0] == '1' && o.batch <= 0;
-        strata::core::Verifier::set_commit_async(!multi_gpu || split_async);   // see Verifier::set_commit_async
-        strata::core::Verifier::set_split_commit_async(split_async);
-    }
-    const auto vocabulary = prepare_draft_vocabulary(o);
-    if (!vocabulary) return 2;
-    bool df2_solo = vocabulary->solo;
+    bool df2_solo = vocabulary.solo;
     auto df2_vocab_path = [&]() -> std::string {   // the draft vocabulary file DFlash2 binds its head from
-        return df2_solo ? vocabulary->file : o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab;
+        return df2_solo ? vocabulary.file : o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab;
     };
-    if (o.pipeline_requested)
-        std::fprintf(stderr, "strata: Lite ignores --pipeline-windows on one GPU\n");
     // Shared request handlers still take a stage list. Lite runs all layers on the primary device.
     std::vector<std::unique_ptr<GpuStage>> stages;
     GpuStage* const last_st = nullptr;
     constexpr bool mtp_first = false;
     constexpr bool df2_first = false;
 
-    auto ranking = load_expert_ranking(o, g, primary_device, argc > 0 && argv[0] ? argv[0] : "");
-    if (!ranking) return 1;
-    auto& profile = ranking->pairs;
-    const bool kqp_spill_on = ranking->spill;
-    const bool kqp_spill_calibrated_strp = ranking->calibrated;
-    // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
-    // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
+    auto& profile = ranking.pairs;
+    const bool kqp_spill_on = ranking.spill;
+    const bool kqp_spill_calibrated_strp = ranking.calibrated;
+    // Keep the initial ranking as the prior for periodic profile saves.
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
-    // Borrowed prompt buffers share the expert cache. Reserve separate VRAM only without borrowing.
-    bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();   // (0.2.10: the auto cache sizing below can clear it, see AUTO NO-BORROW)
-    if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
-    const int64_t prompt_reserve_mib =
-        (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-    {
-        const strata::core::OnDevice on(primary_device);
-        const auto capacity = estimate_kv_capacity(o, model, primary_device, prompt_reserve_mib);
-        const auto residency = plan_kv_residency(o, model.metadata, capacity);
-        apply_kv_residency(o, capacity, residency);
-    }
-
+    bool pf_borrow = prompt.borrow;
+    const int64_t prompt_reserve_mib = prompt.reserve_mib;
     std::vector<std::shared_ptr<strata::core::SharedKvArena>> shared_kv_arenas;
     uint64_t kqp_dev0_vram_bytes = 0;
     auto kqp_cuda_24gb_skv_on = [&]() -> bool {
@@ -13199,7 +13239,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             std::fprintf(stderr, "strata batch: STRATA_BATCH_WINDOW_PLANNER=%d active (slots=%d, win_cap=%d, max_t=%d, track=%s)\n",
                          pmode, o.batch, pcap, batch_max_t(), pmode == 1 ? "0-ULP" : "tier2-w64-tc");
         }
-        ver.bind_providers(cuda_providers);
+        ver.bind_providers(launch.providers);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(wt, &native_head, ver.final_R_all(), err))) {
@@ -13588,7 +13628,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 c.rope = {(int64_t) rope_cfg.type, rope_cfg.freq_base, rope_cfg.factor, rope_cfg.freq_scale(),
                           rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
                           rope_cfg.beta_slow};
-                c.cvec = control->digest;
+                c.cvec = control.digest;
                 c.switches = {
                     {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
                     {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
@@ -16173,7 +16213,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                         (long long) slots_all, (long long) (g.n_layers * g.n_expert), (long long) mib_all,
                         (long long) slots_primary, (long long) mib_primary,
                         o.spec, o.mtp_max_t,
-                        o.suffix_draft, (long long) (free_b >> 20), control->summary.c_str(),
+                        o.suffix_draft, (long long) (free_b >> 20), control.summary.c_str(),
                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
                         pool.workers(), o.pcie_frac,
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
@@ -16417,7 +16457,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             if (dc_pcie_ok && cf.pcie_frac >= 0.0) fix_pcie_share(cf.pcie_frac);
         };
         if (!o.draft_costs.empty() && !policy.fixed()) {
-            dc_key = draft_costs_key(argc, argv, o.draft_costs_key, spec_cost);
+            dc_key = draft_costs_key(launch.argc, launch.argv, o.draft_costs_key, spec_cost);
             strata::spec::CostFile cf;
             std::string why;
             // a machine with no table (a new engine, driver, model or setting discards the file) builds one from the rounds of its normal requests, with live
