@@ -33,7 +33,24 @@ static bool overrides() {
            next.temperature == 0 && std::string_view(tail) == "42";
 }
 
+// All four prefixes leave the option parser at the first field.
+static bool generation_commands() {
+    using strata::program::parse_generation_command;
+    const std::string line = "BGENI 2 35 img_keys=a img.bin 7";
+    const auto b = parse_generation_command(line);
+    if (!b || !b->image || !b->batch || b->slot != 2 || b->budget != 35 ||
+        b->initial_budget() != 1 || line.substr(b->fields) != " img_keys=a img.bin 7") return false;
+    const auto text = parse_generation_command("GEN 0 prefill=1 7");
+    const auto image = parse_generation_command("GENI 3 img.bin 7");
+    const auto bad = parse_generation_command("BGEN 0");
+    return text && !text->image && !text->batch && text->initial_budget() == 0 &&
+           image && image->image && !image->batch && image->initial_budget() == 3 &&
+           bad && bad->batch && !bad->image && bad->budget == 0 &&
+           !parse_generation_command("SAVE path") && !parse_generation_command("GENX 3 7");
+}
+
 int main() {
+    if (!generation_commands()) return 5;
     if (!text_request()) return 1;
     if (!image_request()) return 2;
     if (!overrides()) return 3;

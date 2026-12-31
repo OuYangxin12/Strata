@@ -19601,22 +19601,19 @@ static int run_session(Options& o, const ServerLaunch& launch, LoadedModel model
 
         // A batch admission generates one token here. Its slot owns the rest
         // of the budget and consumes any pending co-read requests.
-        auto admit_batch = [&](const std::string& line, bool image) -> const char* {
-            char* e1 = nullptr;
-            const long b = std::strtol(line.c_str() + (image ? 6 : 5), &e1, 10);
-            char* e2 = nullptr;
-            const long long mn = std::strtoll(e1, &e2, 10);
-            if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+        auto admit_batch = [&](const strata::program::GenerationCommand& command) {
+            const long b = command.slot;
+            if (b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || command.budget < 1) {
                 std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
                 std::fflush(stdout);
-                return nullptr;
+                return false;
             }
             admit_slot = (int) b;
             bs[(size_t) b].co_pending = false; // this BGEN consumes the protected co-read, if any
-            admit_max_new = mn;
+            admit_max_new = command.budget;
             co_set = std::move(co_pending);
             co_pending.clear();
-            return e2;
+            return true;
         };
 
         // Emit final cache statistics only on an explicit QUIT.
@@ -19925,10 +19922,8 @@ static int run_session(Options& o, const ServerLaunch& launch, LoadedModel model
                 return 1;
             }
             admit_slot = -1;
-            const bool batch_image = line.rfind("BGENI ", 0) == 0;
-            const bool batch_admission = batch_image || line.rfind("BGEN ", 0) == 0;
-            const char* batch_tail = batch_admission ? admit_batch(line, batch_image) : nullptr;
-            if (batch_admission && !batch_tail) continue;
+            const auto command = strata::program::parse_generation_command(line);
+            if (command && command->batch && !admit_batch(*command)) continue;
             // #477: every --expert-profile-save-every minutes, before the next request (at QUIT: after the loop)
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
@@ -19948,8 +19943,7 @@ static int run_session(Options& o, const ServerLaunch& launch, LoadedModel model
                 continue;
             }
 
-            const bool geni = batch_image || line.rfind("GENI ", 0) == 0;
-            if (!batch_admission && !geni && line.rfind("GEN ", 0) != 0) {
+            if (!command) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
@@ -19960,10 +19954,10 @@ static int run_session(Options& o, const ServerLaunch& launch, LoadedModel model
                 dc_seen_request = true;
             }
             strata::core::SharedKvMainUse request_main(main_ss_in_use);
-            char* endp = nullptr;
-            const long long max_new = batch_admission ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+            const bool geni = command->image;
+            const long long max_new = command->initial_budget();
             auto [request, payload] = strata::program::parse_request_options(
-                batch_admission ? batch_tail : endp, o.pcie_frac, o.spec_min_p);
+                line.c_str() + command->fields, o.pcie_frac, o.spec_min_p);
             strata::prefill::Prefill::set_pipe_request(request.pipe);   // every request sets it: none carries over
             if (reference_slots && request.pcie_frac != 1.0) {
                 std::printf("ERR reference placement requires pcie_frac=1\n");
@@ -26503,7 +26497,7 @@ static int run_session(Options& o, const ServerLaunch& launch, LoadedModel model
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, logged_checks, cancelled ? " (cancelled)" : "");
-            if (linear_on && !batch_admission) {
+            if (linear_on && !command->batch) {
                 linear_gen.emitted = produced_n;
                 linear_gen.report(linear_source, 0, true);
             }

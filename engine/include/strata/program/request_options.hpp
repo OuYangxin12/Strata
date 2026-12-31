@@ -3,11 +3,43 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace strata::program {
+
+// Keep offsets into the input line so moving a command cannot invalidate its payload.
+struct GenerationCommand {
+    bool image;
+    bool batch;
+    long slot;
+    long long budget;
+    std::size_t fields;
+
+    // Batch admission produces the first token. Later windows run in the slot.
+    long long initial_budget() const { return batch ? 1 : budget; }
+};
+
+// Recognize generation only. The caller handles session commands and checks
+// slot availability before consuming any pending co-reads.
+inline std::optional<GenerationCommand> parse_generation_command(const std::string& line) {
+    const bool batch = line.starts_with("BGEN ") || line.starts_with("BGENI ");
+    const bool image = line.starts_with("GENI ") || line.starts_with("BGENI ");
+    if (!batch && !image && !line.starts_with("GEN ")) return std::nullopt;
+
+    const char* cursor = line.c_str() + 4 + batch + image;
+    char* end = nullptr;
+    long slot = -1;
+    if (batch) {
+        slot = std::strtol(cursor, &end, 10);
+        cursor = end;
+    }
+    // Missing budgets parse as zero. Only ordinary prefill-only requests allow zero.
+    const long long budget = std::strtoll(cursor, &end, 10);
+    return GenerationCommand{image, batch, slot, budget, std::size_t(end - line.c_str())};
+}
 
 // One set of overrides per GEN, GENI or batch admission. Unspecified sampling
 // options request greedy decoding without penalties.
