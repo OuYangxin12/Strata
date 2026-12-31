@@ -6848,6 +6848,54 @@ static void apply_kv_residency(Options& o, const kv_spill::AutoKvSpillInput& ki,
     }
 }
 
+struct GenerationRequest {
+    strata::program::RequestOptions options;
+    std::vector<float> bias;
+    std::string embedding_path;
+    std::vector<int64_t> tokens;
+};
+
+// Decode the fields after the command header. Reject malformed requests before
+// choosing a drafter or touching the previous prompt's state.
+static std::optional<GenerationRequest> parse_generation_request(
+        const Options& o, const strata::program::GenerationCommand& command,
+        const std::string& line, int n_vocab, bool reference_slots, bool linear_on) {
+    const bool geni = command.image;
+    const long long max_new = command.initial_budget();
+    auto [request, payload] = strata::program::parse_request_options(
+        line.c_str() + command.fields, o.pcie_frac, o.spec_min_p);
+    strata::prefill::Prefill::set_pipe_request(request.pipe);   // every request sets it: none carries over
+    if (reference_slots && request.pcie_frac != 1.0) {
+        std::printf("ERR reference placement requires pcie_frac=1\n");
+        return std::nullopt;
+    }
+    std::vector<float> req_bias;
+    std::string bias_error;
+    if (request.bias_present && !strata::core::parse_logit_bias(request.bias_text, (int) n_vocab, req_bias, bias_error)) {
+        std::printf("ERR logit_bias: %s\n", bias_error.c_str());
+        return std::nullopt;
+    }
+    if (linear_on && !(request.temperature <= 0.0f)) {
+        std::printf("ERR linear requires greedy decoding\n");
+        return std::nullopt;
+    }
+    std::string emb_path;
+    if (geni && payload != nullptr) {
+        while (*payload == ' ') ++payload;
+        const char* gap = std::strchr(payload, ' ');
+        if (gap != nullptr) { emb_path.assign(payload, (size_t) (gap - payload)); payload = gap; }
+    }
+    std::vector<int64_t> ids;
+    std::string pe;
+    const bool valid_budget = request.prefill_only ? max_new == 0 : max_new > 0;
+    if (!valid_budget || payload == nullptr ||
+        (geni && emb_path.empty()) || !parse_i64_list(payload, ids, pe)) {
+        std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
+        return std::nullopt;
+    }
+    return GenerationRequest{std::move(request), std::move(req_bias), std::move(emb_path), std::move(ids)};
+}
+
 // Keep the addresses captured by the session valid until all request handlers
 // have returned. The reader stops before the stream partition is released.
 struct SessionResources {
@@ -19908,6 +19956,51 @@ static int run_session(Options& o, const ServerLaunch& launch, LoadedModel model
             return true;
         };
 
+        struct RequestDraft {
+            bool dflash;
+            uint64_t bandit_key;
+        };
+
+        // Select the drafter once per prompt. Keep its policy and window limits
+        // in sync and return the key used to record throughput at completion.
+        auto configure_request_draft = [&](strata::program::RequestOptions& request,
+                                           const std::vector<int64_t>& ids) {
+            const int64_t n = (int64_t) ids.size();
+            bool req_df2 = use_df2;
+            uint64_t bandit_key = 0;
+            if (use_df2 && o.draft_auto) {
+                const std::string& d = !request.draft.empty() ? request.draft : o.draft_rule;
+                if (d == "mtp") req_df2 = false;
+                else if (d == "dflash2" || d == "df2") req_df2 = true;
+                else if (d == "learn") {   // what this kind of request (its first prompt tokens: the system prompt of the app) did best so far, with some exploring
+                    bandit_key = 1469598103934665603ull;
+                    for (int64_t i = 1; i < std::min<int64_t>(n, 33); ++i) bandit_key = (bandit_key ^ (uint64_t) ids[(size_t) i]) * 1099511628211ull;
+                    DraftBandit& b = bandit[bandit_key];
+                    const int64_t r = b.reqs++;
+                    if (b.n[1] < 2) req_df2 = true;
+                    else if (b.n[0] < 2) req_df2 = false;
+                    else {
+                        const bool df_better = b.tps[1] >= 0.99 * b.tps[0];   // DFlash2 unless the MTP is clearly ahead
+                        const int every = std::fabs(b.tps[1] / b.tps[0] - 1.0) < 0.04 ? 6 : 12;   // the other one is tried now and then
+                        req_df2 = (r % every == every - 1) ? !df_better : df_better;
+                    }
+                }
+                if (!req_df2 && !request.spec_min_p_set && o.draft_mtp_min_p >= 0.0) request.spec_min_p = o.draft_mtp_min_p;
+                if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
+                S_mtp = req_df2 ? std::min(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
+                S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
+                if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+            }
+            // Long prompts share the same MTP policy but can use a shorter
+            // window. Restore the original limit on the next short prompt.
+            if (o.spec_long_ctx > 0 && use_mtp && !use_df2) {
+                if (S_mtp_uncapped < 0) S_mtp_uncapped = S_mtp;
+                S_mtp = (n >= o.spec_long_ctx && S_mtp_uncapped > 2) ? 2 : S_mtp_uncapped;
+                mtp.set_max_drafts(S_mtp - 1);
+            }
+            return RequestDraft{req_df2, bandit_key};
+        };
+
         // Service loop: admit a command, restore its prefix, prefill the
         // remaining prompt, then verify and publish successive decode windows.
         for (;;) {
@@ -19956,74 +20049,12 @@ static int run_session(Options& o, const ServerLaunch& launch, LoadedModel model
             strata::core::SharedKvMainUse request_main(main_ss_in_use);
             const bool geni = command->image;
             const long long max_new = command->initial_budget();
-            auto [request, payload] = strata::program::parse_request_options(
-                line.c_str() + command->fields, o.pcie_frac, o.spec_min_p);
-            strata::prefill::Prefill::set_pipe_request(request.pipe);   // every request sets it: none carries over
-            if (reference_slots && request.pcie_frac != 1.0) {
-                std::printf("ERR reference placement requires pcie_frac=1\n");
-                continue;
-            }
-            bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
-            std::vector<float> req_bias;
-            std::string bias_error;
-            if (request.bias_present && !strata::core::parse_logit_bias(request.bias_text, (int) n_vocab, req_bias, bias_error)) {
-                std::printf("ERR logit_bias: %s\n", bias_error.c_str());
-                continue;
-            }
-            if (linear_on && !(request.temperature <= 0.0f)) {
-                std::printf("ERR linear requires greedy decoding\n");
-                continue;
-            }
-            std::string emb_path;
-            if (geni && payload != nullptr) {
-                while (*payload == ' ') ++payload;
-                const char* gap = std::strchr(payload, ' ');
-                if (gap != nullptr) { emb_path.assign(payload, (size_t) (gap - payload)); payload = gap; }
-            }
-            std::vector<int64_t> ids;
-            std::string pe;
-            if ((max_new < 1 && !(max_new == 0 && request.prefill_only)) || (request.prefill_only && max_new != 0) || payload == nullptr ||
-                (geni && emb_path.empty()) || !parse_i64_list(payload, ids, pe)) {
-                std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
-                continue;
-            }
+            auto parsed = parse_generation_request(o, *command, line, (int) n_vocab, reference_slots, linear_on);
+            if (!parsed) continue;
+            auto& [request, req_bias, emb_path, ids] = *parsed;
             const int64_t n = (int64_t) ids.size();
-            // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
-            uint64_t bandit_key = 0;
-            if (use_df2 && o.draft_auto) {
-                const std::string& d = !request.draft.empty() ? request.draft : o.draft_rule;
-                if (d == "mtp") req_df2 = false;
-                else if (d == "dflash2" || d == "df2") req_df2 = true;
-                else if (d == "learn") {   // what this kind of request (its first prompt tokens: the system prompt of the app) did best so far, with some exploring
-                    bandit_key = 1469598103934665603ull;
-                    for (int64_t i = 1; i < std::min<int64_t>(n, 33); ++i) bandit_key = (bandit_key ^ (uint64_t) ids[(size_t) i]) * 1099511628211ull;
-                    DraftBandit& b = bandit[bandit_key];
-                    const int64_t r = b.reqs++;
-                    if (b.n[1] < 2) req_df2 = true;
-                    else if (b.n[0] < 2) req_df2 = false;
-                    else {
-                        const bool df_better = b.tps[1] >= 0.99 * b.tps[0];   // DFlash2 unless the MTP is clearly ahead
-                        const int every = std::fabs(b.tps[1] / b.tps[0] - 1.0) < 0.04 ? 6 : 12;   // the other one is tried now and then
-                        req_df2 = (r % every == every - 1) ? !df_better : df_better;
-                    }
-                }
-                if (!req_df2 && !request.spec_min_p_set && o.draft_mtp_min_p >= 0.0) request.spec_min_p = o.draft_mtp_min_p;
-                if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
-                S_mtp = req_df2 ? std::min(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
-                S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
-                if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
-            }
-            // ONE-ENG --spec-long-ctx N: a deeper MTP window pays at a short context and costs at a long one; a request whose prompt has N
-            // tokens or more drafts one MTP token, as --spec 2 does.  The drafts are only proposals: the verified tokens are the same as
-            // with --spec 2 (P100, v3 Compact: 14 of 14 cases x 200 ids).  One draft policy (MTP or lookup window) for both regimes: a policy
-            // of their own for the long requests started cold at the first one and lost on a lookup-heavy 3K prompt (P100 -14 % against
-            // --spec 2, shared -6 %); on the RTX 5070 (v2 Compact, 4 rounds) the shared policy was within -1 % of --spec 2 from 3K up and
-            // +6..+17 % below.  Not with the DFlash2 drafter loaded (its own window rule).
-            if (o.spec_long_ctx > 0 && use_mtp && !use_df2) {
-                if (S_mtp_uncapped < 0) S_mtp_uncapped = S_mtp;
-                S_mtp = (n >= o.spec_long_ctx && S_mtp_uncapped > 2) ? 2 : S_mtp_uncapped;
-                mtp.set_max_drafts(S_mtp - 1);
-            }
+            auto [req_df2, bandit_key] = configure_request_draft(request, ids);
+
             if (request.prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
