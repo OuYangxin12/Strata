@@ -6226,166 +6226,141 @@ static bool initialize_ple(const Options& o, const LoadedModel& model, PleStorag
     return true;
 }
 
-// Build the per-session cache and verifier around the loaded model, then serve
-// stdin commands. The caller retains all process-wide registrations.
-static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cuda_provider::DeviceProviders& cuda_providers,
-                              const strata::execution::RuntimePolicy& resolved_policy, DraftMethod draft_method,
-                              LoadedModel model, int argc, char** argv) {
-    auto& g = model.metadata.geometry;
-    auto& K = model.metadata.experts_per_token;
-    const auto& rope_cfg = model.rope;
-    auto& wt = model.weights;
-    const auto linear_mode = draft_method.mode;
-    const char* linear_source = draft_method.source;
-    const bool linear_on = linear_mode != strata::spec::linear::Mode::off;
-    const int reference_slots = resolved_policy.memory.reference_slots;
-    const bool native_pack = strata::kernels::cpu::expert_layout().native;
-    const int primary_device = devices.primary;
-    const auto& remote_dev = devices.helpers;
-    const bool remote_caches = devices.remote_caches;
-    const bool pcie_given = devices.pcie_given;
-    const int64_t slot_guard = devices.slot_guard;
-    constexpr bool multi_gpu = false;
-    constexpr bool split_same = false;
-    std::string err;
-    auto pcie_balance = [&]() {
-        const char* e = ::strata::program::RuntimeConfig::value("STRATA_PCIE_BALANCE");
-        return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
-    };
-    // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
-    // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
-    int32_t* d_mrope = nullptr;
-    std::vector<int32_t> mrope_host;
+// M-RoPE starts with the identity mapping. Both buffers are reused when
+// requests supply image positions after graph capture.
+struct PositionTable {
+    int32_t* device = nullptr;
+    std::vector<int32_t> host;
+};
+
+static bool initialize_positions(const Options& o, PositionTable& positions) {
     if (o.vision) {
         const int64_t cells = o.max_context + 64;
-        mrope_host.resize((size_t) cells * 3);
+        positions.host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
-            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+            positions.host[(size_t) c * 3] = positions.host[(size_t) c * 3 + 1] = positions.host[(size_t) c * 3 + 2] = (int32_t) c;
+        if (cudaMalloc(&positions.device, positions.host.size() * sizeof(int32_t)) != cudaSuccess ||
+            cudaMemcpy(positions.device, positions.host.data(), positions.host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                 cudaSuccess) {
             std::fprintf(stderr, "strata generate: cannot allocate the image position table\n");
-            return 1;
+            return false;
         }
-        strata::kernels::mrope_table_set(d_mrope);
+        strata::kernels::mrope_table_set(positions.device);
     }
-    strata::kernels::ple_set_native_postops(o.native_ple_postops);
-    // before session_init: every graph captured from here on has the vector's kernels where it applies
-    std::string cvec_summary = "0";
-    uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
+    return true;
+}
+
+// A session file can only resume with the same control vector.
+struct ControlVectorInfo {
+    std::string summary = "0";
+    uint64_t digest = 0;
+};
+
+static std::optional<ControlVectorInfo> prepare_control_vector(const Options& o, const strata::core::ModelGeometry& g) {
+    ControlVectorInfo info;
     if (!o.cvec_files.empty()) {
         std::string ce;
-        if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
+        if (!load_control_vectors(o, g, info.summary, info.digest, ce)) {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
-            return 2;
+            return std::nullopt;
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
-        return 2;
+        return std::nullopt;
     }
+    return info;
+}
 
-    strata::core::SessionState ss;
-    void* sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
-    // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  All four session
-    // calls - `session_capture`, `session_replay`, `session_token` and `session_loop` - were handed `nullptr`,
-    // i.e. stream 0.  `bench/micro/kernel_costs.cu` measures what that costs: EVERY kernel it launches through
-    // a wrapper comes back at 28-31 us REGARDLESS OF SIZE, `scale_inplace` on 2,048 floats and `silu_inplace`
-    // on 10,240 floats being indistinguishable, which is a fixed per-launch cost and not execution.
-    // `bench/micro/graph_node_cost.cu` measures the same kernels on a real stream at 3.63 us ungrapped and
-    // 0.805 us inside a graph.  **That is an ~8x penalty on every launch in the engine.**
-    cudaStream_t main_stream = nullptr;
-    if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
-        std::fprintf(stderr, "strata generate: cannot create the main stream\n");
-        return 1;
+struct GreenPrefillStreams {
+    cudaStream_t cs = nullptr;
+    cudaStream_t side = nullptr;
+    ~GreenPrefillStreams() {
+        if (cs) (void) cudaStreamDestroy(cs);
+        if (side) (void) cudaStreamDestroy(side);
     }
-    void* const main_cs = (void*) main_stream;
+};
 
-    // Opt-in G2 disjoint two-way CUDA Green Contexts (#8962; inspired by MIT PcificLtd/perence).
-    // Declared before sp/ver/df2/slot_df2 so every green stream is destroyed before GreenPartition::~GreenPartition().
-    strata::core::GreenPartition green_part;
-    struct GreenPrefillStreams {
-        cudaStream_t cs = nullptr;
-        cudaStream_t side = nullptr;
-        ~GreenPrefillStreams() {
-            if (cs) (void) cudaStreamDestroy(cs);
-            if (side) (void) cudaStreamDestroy(side);
-        }
-    } green_pf_streams;
-    // Persistent worker thread for STRATA_BATCH_CONCURRENT_READ=1 (#8962): keeps thread_local GPU workspaces
-    // (such as gdn_chunk Ws) alive across chunks so thread exit never triggers cudaFree() device-wide stalls,
-    // sets primary_device once on the worker thread, and unpins off the decode host core once at startup.
-    // Owns cv_done internally so wait() can never race with stack destruction of a caller condition variable.
-    struct ConcReadWorker {
-        int device = 0;
-        std::mutex mu;
-        std::condition_variable cv_job;
-        std::condition_variable cv_done;
-        std::function<void()> fn;
-        bool has_job = false;
-        bool busy = false;
-        bool quit = false;
-        std::thread th;
+// Keep per-thread CUDA workspaces alive between prompt chunks.
+struct ConcReadWorker {
+    int device = 0;
+    std::mutex mu;
+    std::condition_variable cv_job;
+    std::condition_variable cv_done;
+    std::function<void()> fn;
+    bool has_job = false;
+    bool busy = false;
+    bool quit = false;
+    std::thread th;
 
-        void ensure_started() {
-            if (th.joinable()) return;
-            const int dev = device;
-            th = std::thread([this, dev] {
-                if (dev != 0) (void) cudaSetDevice(dev);
+    void ensure_started() {
+        if (th.joinable()) return;
+        const int dev = device;
+        th = std::thread([this, dev] {
+            if (dev != 0) (void) cudaSetDevice(dev);
 #if !defined(_WIN32)
-                if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+            if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
 #endif
-                for (;;) {
-                    std::function<void()> job;
-                    {
-                        std::unique_lock<std::mutex> lk(mu);
-                        cv_job.wait(lk, [this] { return has_job || quit; });
-                        if (quit && !has_job) break;
-                        job = std::move(fn);
-                        has_job = false;
-                    }
-                    if (job) job();
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        busy = false;
-                    }
-                    cv_done.notify_all();
+            for (;;) {
+                std::function<void()> job;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_job.wait(lk, [this] { return has_job || quit; });
+                    if (quit && !has_job) break;
+                    job = std::move(fn);
+                    has_job = false;
                 }
-            });
-        }
-
-        void submit(std::function<void()> job) {
-            ensure_started();
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                fn = std::move(job);
-                has_job = true;
-                busy = true;
+                if (job) job();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    busy = false;
+                }
+                cv_done.notify_all();
             }
-            cv_job.notify_one();
-        }
+        });
+    }
 
-        void wait() {
-            std::unique_lock<std::mutex> lk(mu);
-            cv_done.wait(lk, [this] { return !busy; });
+    void submit(std::function<void()> job) {
+        ensure_started();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = std::move(job);
+            has_job = true;
+            busy = true;
         }
+        cv_job.notify_one();
+    }
 
-        ~ConcReadWorker() {
-            if (!th.joinable()) return;
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                quit = true;
-            }
-            cv_job.notify_one();
-            th.join();
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [this] { return !busy; });
+    }
+
+    ~ConcReadWorker() {
+        if (!th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            quit = true;
         }
-    } conc_worker;
-    conc_worker.device = primary_device;
-    // PR 12/13/14 (STRATA_RTX30_Q4 / _EXACT on discrete sm_86, OFF by default):
-    // Enable validated 0-ULP serving defaults (direct D2D slot copy + batchsync, slim slots, Shared KV CoW,
-    // concurrent read + disjoint Green Contexts with min_tokens=64, and DF2 active-slot cap >4) while honoring
-    // every explicit user environment override.
+        cv_job.notify_one();
+        th.join();
+    }
+};
+
+// Destruction runs in reverse order. Stop the worker before releasing its
+// streams, and release both streams before destroying the CUDA partition.
+struct SessionStreams {
+    cudaStream_t main = nullptr;
+    strata::core::GreenPartition partition;
+    GreenPrefillStreams prefill;
+    ConcReadWorker reader;
+    bool concurrent = false;
+    int64_t min_tokens = 0;
+};
+
+// Apply card-specific defaults before reading concurrent prefill settings.
+static void configure_concurrent_defaults(const Options& o, int primary_device) {
     if (strata::core::rtx30_q4_active(primary_device) && o.serve && o.batch >= 2) {
         auto set_rtx30_dflt = [](const char* k, const char* v) {
 #if defined(_WIN32)
@@ -6422,14 +6397,27 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                      "strata batch: STRATA_RTX30_Q4 serving policy active on CUDA%d (mode=%s, batch=%d, exact-safe PR12/13/14 defaults applied)\n",
                      primary_device, strata::core::rtx30_q4_fast(primary_device) ? "fast" : "exact", o.batch);
     }
-    const bool conc1 = [] {
+}
+
+// Green contexts are optional. If either stream cannot be created, keep
+// the regular streams and release any partially created partition.
+static bool initialize_streams(const Options& o, int primary_device, SessionStreams& streams) {
+    if (cudaStreamCreateWithFlags(&streams.main, cudaStreamNonBlocking) != cudaSuccess) {
+        std::fprintf(stderr, "strata generate: cannot create the main stream\n");
+        return false;
+    }
+    streams.reader.device = primary_device;
+    configure_concurrent_defaults(o, primary_device);
+    auto& green_part = streams.partition;
+    auto& green_pf_streams = streams.prefill;
+    streams.concurrent = [] {
         const char* v = ::strata::program::RuntimeConfig::value("STRATA_BATCH_CONCURRENT_READ");
         return v != nullptr && std::atoi(v) != 0;
     }();
     const int green_prefill_sms_req = strata::core::green_prefill_sms_env(::strata::program::RuntimeConfig::value("STRATA_GREEN_PREFILL_SMS"));
-    const int64_t green_min_tokens = strata::core::green_min_tokens_env(::strata::program::RuntimeConfig::value("STRATA_GREEN_PREFILL_MIN_TOKENS"));
+    streams.min_tokens = strata::core::green_min_tokens_env(::strata::program::RuntimeConfig::value("STRATA_GREEN_PREFILL_MIN_TOKENS"));
     if (green_prefill_sms_req > 0) {
-        if (!o.serve || o.batch < 2 || !o.no_prefill_borrow || !conc1 ||
+        if (!o.serve || o.batch < 2 || !o.no_prefill_borrow || !streams.concurrent ||
             strata::core::shared_kv_pool_enabled()) {
             std::fprintf(stderr,
                          "strata batch: STRATA_GREEN_PREFILL_SMS=%d ignored (requires --serve --batch >=2 single GPU, "
@@ -6449,7 +6437,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                                  "strata batch: G2 disjoint CUDA Green Contexts active on CUDA%d: prefill=%d SMs + decode=%d SMs "
                                  "(total=%d SMs, G3 chunk gate>=%lld tokens; inspired by MIT PcificLtd/perence)\n",
                                  primary_device, green_part.prefill_sms(), green_part.decode_sms(), green_part.total_sms(),
-                                 (long long) green_min_tokens);
+                                 (long long) streams.min_tokens);
                 } else {
                     if (green_pf_streams.cs) { (void) cudaStreamDestroy(green_pf_streams.cs); green_pf_streams.cs = nullptr; }
                     if (green_pf_streams.side) { (void) cudaStreamDestroy(green_pf_streams.side); green_pf_streams.side = nullptr; }
@@ -6461,27 +6449,74 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             }
         }
     }
+    return true;
+}
 
-    strata::core::Doorbell db;
+// The doorbell and routed expert output buffer must exist before graph capture.
+static bool initialize_session_buffers(const Options& o, const LoadedModel& model, strata::core::SessionState& ss,
+                                       strata::core::Doorbell& db, PleStorage& ple, float*& d_parts) {
+    const auto& g = model.metadata.geometry;
+    const int64_t K = model.metadata.experts_per_token;
     if (strata::core::doorbell_init(g, K, db) == 0) {
         std::fprintf(stderr, "strata generate: doorbell_init failed\n");
-        return 1;
+        return false;
     }
     ss.db = &db;
 
-    PleStorage ple;
-    if (!initialize_ple(o, model, ple, ss)) return 1;
-    auto& ple_table = ple.table;
-    bool& ple_lock_by_policy = ple.locked_by_policy;
-
-    float* d_parts = nullptr;
+    if (!initialize_ple(o, model, ple, ss)) return false;
     if (cudaMalloc(&d_parts, (size_t) K * g.n_embd * 4) != cudaSuccess ||
         cudaMemset(d_parts, 0, (size_t) K * g.n_embd * 4) != cudaSuccess) {
         std::fprintf(stderr, "strata generate: the parts buffer failed\n");
-        return 1;
+        return false;
     }
     mem_mark("the PLE and parts buffers");   // ONE-ENG VRAM census (STRATA_TRACE=1)
+    return true;
+}
 
+// Build the per-session cache and verifier around the loaded model, then serve
+// stdin commands. The caller retains all process-wide registrations.
+static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cuda_provider::DeviceProviders& cuda_providers,
+                              const strata::execution::RuntimePolicy& resolved_policy, DraftMethod draft_method,
+                              LoadedModel model, int argc, char** argv) {
+    auto& g = model.metadata.geometry;
+    auto& K = model.metadata.experts_per_token;
+    const auto& rope_cfg = model.rope;
+    auto& wt = model.weights;
+    const auto linear_mode = draft_method.mode;
+    const char* linear_source = draft_method.source;
+    const bool linear_on = linear_mode != strata::spec::linear::Mode::off;
+    const int reference_slots = resolved_policy.memory.reference_slots;
+    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    const int primary_device = devices.primary;
+    const auto& remote_dev = devices.helpers;
+    const bool remote_caches = devices.remote_caches;
+    const bool pcie_given = devices.pcie_given;
+    const int64_t slot_guard = devices.slot_guard;
+    constexpr bool multi_gpu = false;
+    constexpr bool split_same = false;
+    std::string err;
+    auto pcie_balance = [&]() {
+        const char* e = ::strata::program::RuntimeConfig::value("STRATA_PCIE_BALANCE");
+        return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
+    };
+    PositionTable positions;
+    if (!initialize_positions(o, positions)) return 1;
+    strata::kernels::ple_set_native_postops(o.native_ple_postops);
+    const auto control = prepare_control_vector(o, g);
+    if (!control) return 2;
+
+    strata::core::SessionState ss;
+    SessionStreams streams;
+    if (!initialize_streams(o, primary_device, streams)) return 1;
+    strata::core::Doorbell db;
+    PleStorage ple;
+    float* d_parts = nullptr;
+    if (!initialize_session_buffers(o, model, ss, db, ple, d_parts)) return 1;
+
+    void* sbuf = nullptr;
+    void* const main_cs = (void*) streams.main;
+    auto& ple_table = ple.table;
+    bool& ple_lock_by_policy = ple.locked_by_policy;
     // STRATA_SPLIT_COMMIT_ASYNC=1 (opt-in): a layer split commits without the host wait too, as one GPU does.  Each
     // stage's commit runs on its own stream ahead of its next window, and every wait_commit below waits for all the
     // stages.  Not with --batch (its admissions and the concurrent prompt read are not covered); STRATA_COMMIT_SYNC=1
@@ -8079,7 +8114,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 std::string e2;
                 for (int b = 0; b < n_df2_alloc; ++b) {
                     auto d = std::make_unique<strata::core::Dflash2Drafter>();
-                    if (green_part.active() && !multi_gpu) d->set_green_ctx(&green_part);
+                    if (streams.partition.active() && !multi_gpu) d->set_green_ctx(&streams.partition);
                     if (!d->clone_alloc(df2, e2)) {
                         std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: slot %d drafter: %s%s\n", b, e2.c_str(), vram_free_note().c_str());
                         return 1;
@@ -13106,7 +13141,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
-        if (green_part.active() && !multi_gpu && stages.empty()) ver.set_green_ctx(&green_part);
+        if (streams.partition.active() && !multi_gpu && stages.empty()) ver.set_green_ctx(&streams.partition);
         if (strata::program::batch_window_planner::planner_enabled() && stages.empty() && o.batch > 0) {
             ver.set_batch_graph_limit(64);
             const int pmode = strata::program::batch_window_planner::planner_mode();
@@ -13505,7 +13540,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 c.rope = {(int64_t) rope_cfg.type, rope_cfg.freq_base, rope_cfg.factor, rope_cfg.freq_scale(),
                           rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
                           rope_cfg.beta_slow};
-                c.cvec = cvec_digest;
+                c.cvec = control->digest;
                 c.switches = {
                     {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
                     {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
@@ -16090,7 +16125,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                         (long long) slots_all, (long long) (g.n_layers * g.n_expert), (long long) mib_all,
                         (long long) slots_primary, (long long) mib_primary,
                         o.spec, o.mtp_max_t,
-                        o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
+                        o.suffix_draft, (long long) (free_b >> 20), control->summary.c_str(),
                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
                         pool.workers(), o.pcie_frac,
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
@@ -16248,7 +16283,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     if (reference_slots) return 1;
                 } else {
                     strata::core::session_zero(ss, g, nullptr, main_cs);
-                    cudaStreamSynchronize(main_stream);
+                    cudaStreamSynchronize(streams.main);
                 }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
@@ -19913,7 +19948,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             }
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
-            // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
+            // #6493: validate prompt + max_new before writing positions.host (overflow-safe).
             if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
                             (long long) max_new, (long long) o.max_context);
@@ -19923,15 +19958,15 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
                 row_ptr.assign((size_t) n, nullptr);
-                const int64_t cells = (int64_t) mrope_host.size() / 3;
+                const int64_t cells = (int64_t) positions.host.size() / 3;
                 if (n > cells) {
                     std::printf("ERR prompt (%lld tokens) exceeds position table (%lld)\n", (long long) n, (long long) cells);
                     continue;
                 }
                 auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
-                    mrope_host[(size_t) c * 3] = (int32_t) t;
-                    mrope_host[(size_t) c * 3 + 1] = (int32_t) h;
-                    mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
+                    positions.host[(size_t) c * 3] = (int32_t) t;
+                    positions.host[(size_t) c * 3 + 1] = (int32_t) h;
+                    positions.host[(size_t) c * 3 + 2] = (int32_t) w;
                 };
                 if (!geni) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
@@ -19993,12 +20028,12 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
                 auto upload_mrope = [&]() -> bool {
-                    bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                    bool ok = cudaMemcpy(positions.device, positions.host.data(), positions.host.size() * sizeof(int32_t),
                                          cudaMemcpyHostToDevice) == cudaSuccess;
                     for (auto& st : stages) {
                         const strata::core::OnDevice on(st->dev);
                         cudaDeviceSynchronize();
-                        ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                        ok = ok && cudaMemcpy(st->mrope, positions.host.data(), positions.host.size() * sizeof(int32_t),
                                               cudaMemcpyHostToDevice) == cudaSuccess;
                     }
                     return ok;
@@ -21344,7 +21379,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
                 strata::core::session_zero(active_ss(0), g, nullptr, main_cs);
-                cudaStreamSynchronize(main_stream);
+                cudaStreamSynchronize(streams.main);
                 for (size_t i = 0; i < stages.size(); ++i) {
                     const strata::core::OnDevice on(stages[i]->dev);
                     strata::core::session_zero(active_ss(i + 1), g, nullptr, (void*) stages[i]->stream);
@@ -21373,7 +21408,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     // (--adapt-swaps 0) the answer must match the restored one token for token; anything the
                     // checkpoint missed shows up as a difference.
                     strata::core::session_zero(active_ss(0), g, nullptr, main_cs);
-                    cudaStreamSynchronize(main_stream);
+                    cudaStreamSynchronize(streams.main);
                     for (size_t i = 0; i < stages.size(); ++i) {
                         const strata::core::OnDevice on(stages[i]->dev);
                         strata::core::session_zero(active_ss(i + 1), g, nullptr, (void*) stages[i]->stream);
@@ -21827,7 +21862,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
             static double itl_rate = 0.0;   // tok/s of full pieces read with ITL cap enabled (EWMA, half weight)
             // Disable busy piece/borrow capping only when concurrent read is actually active (requires --no-prefill-borrow).
             const bool itl_eligible = itl_target_ms > 0.0 && o.batch > 0 &&
-                                      !o.prefill_head_alias && !(conc1 && o.no_prefill_borrow && ss.shared_kv == nullptr);
+                                      !o.prefill_head_alias && !(streams.concurrent && o.no_prefill_borrow && ss.shared_kv == nullptr);
             auto itl_cap_chunk = [&](int64_t chunk) -> int64_t {
                 if (!itl_eligible || !batch_on()) return chunk;
                 const int64_t lo = itl_min_env > 0 ? itl_min_env
@@ -22615,7 +22650,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     }
                     return run_ok;
                 };
-                // STRATA_BATCH_CONCURRENT_READ=1 (`conc1` above, opt-in, one GPU, --batch with --no-prefill-borrow):
+                // STRATA_BATCH_CONCURRENT_READ=1 (`streams.concurrent` above, opt-in, one GPU, --batch with --no-prefill-borrow):
                 // the prompt is read on a thread of its own while this thread keeps the slots' batch windows going, so
                 // the decoding slots do not stop for an admission.  The prompt writes the main session, the windows the
                 // slots' sessions; the prompt borrows no cache slots (--no-prefill-borrow), so the windows' experts stay
@@ -22624,16 +22659,16 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                 bool last_conc_green = false;
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     last_conc_green = false;
-                    if (!conc1 || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
+                    if (!streams.concurrent || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
                         !req_imgs.empty() || kvg.on || slot_kv_elastic || slot_gdn_elastic || ss.shared_kv != nullptr ||
                         (!co_set.empty() && !co_tried && admit_slot >= 0))
                         // co_run mutates follower slot sessions and may synchronize the device; do it before
                         // starting a reader alongside batch windows (which may also pad those idle slots).
                         return run(q, r);
                     const bool use_green_pf = strata::core::green_chunk_eligible(
-                        green_part.active() && green_pf_streams.cs != nullptr, r - q, green_min_tokens);
+                        streams.partition.active() && streams.prefill.cs != nullptr, r - q, streams.min_tokens);
                     if (use_green_pf) {
-                        sp.set_compute_stream((void*) green_pf_streams.cs, (void*) green_pf_streams.side);
+                        sp.set_compute_stream((void*) streams.prefill.cs, (void*) streams.prefill.side);
                         last_conc_green = true;
                     }
                     std::atomic<bool> done{false};
@@ -22642,7 +22677,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     in_conc_prompt_read = true;
                     conc_read = true;
                     strata::prefill::Prefill::set_share_blocked(true);
-                    conc_worker.submit([&] {
+                    streams.reader.submit([&] {
                         try {   // (an exception leaving the worker ends the process: a failed read instead)
                             read_ok = run(q, r);
                         } catch (const std::exception& x) {
@@ -22678,7 +22713,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                             }
                         }
                     }
-                    conc_worker.wait();
+                    streams.reader.wait();
                     if (use_green_pf) {
                         sp.set_compute_stream(main_cs, nullptr);
                     }
@@ -22775,7 +22810,7 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
                     py_rs.exact = py_exact;
                     py_rs.writers = batch_on();
                     py_rs.text_only = req_imgs.empty();
-                    py_rs.other_concurrent = conc1 && ss.shared_kv == nullptr;
+                    py_rs.other_concurrent = streams.concurrent && ss.shared_kv == nullptr;
                     py_rs.lends_experts = !o.no_prefill_borrow;
                     py_rs.grid = chunk;
                     const int64_t py_piece = pyr::sub_piece(py_rs);
