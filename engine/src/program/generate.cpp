@@ -6473,6 +6473,372 @@ static bool initialize_session_buffers(const Options& o, const LoadedModel& mode
     return true;
 }
 
+struct DraftVocabulary {
+    bool solo = false;
+    std::string file;
+};
+
+// Resolve the DFlash2 vocabulary before releasing the MTP directory option.
+static std::optional<DraftVocabulary> prepare_draft_vocabulary(Options& o) {
+    DraftVocabulary vocab;
+    if (o.draft == "dflash2" && o.draft_auto && o.draft_fallback == "none") {
+        std::fprintf(stderr, "strata generate: --draft auto keeps both drafters (a request picks one); --draft-fallback none is for --draft dflash2\n");
+        return std::nullopt;
+    }
+    if (o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp") {   // (unset or none)
+        const bool native_head = strata::core::Dflash2Drafter::head_native();
+        if ((!native_head && (o.mtp.empty() && o.mtp_draft_vocab.empty())) || o.spec < 2 || o.draft_model.empty()) {   // --mtp-draft-vocab FILE (or STRATA_DF2_HEAD=native) needs no MTP folder
+            std::fprintf(stderr, "strata generate: --draft dflash2 drafts without the MTP layer (--draft-fallback mtp loads it too) and needs --draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR, for DIR/draft_vocab.bin)\n");
+            return std::nullopt;
+        }
+        if (!strata::core::Dflash2Drafter::head_native()) {   // without the vocabulary subset the DFlash2 would run its head over all of the target's rows (+0.7 ms a round measured on Metal) without a word.
+            // Metal alone has a packaged default subset to fall back to (the Mac's MTP folder is empty by design); everywhere else a missing file is the error.
+            std::string packaged;
+            bool whole_head_ok = false;
+            const strata::spec::Df2Vocab dv = strata::spec::df2_vocab_resolve(o.mtp, o.mtp_draft_vocab, packaged, whole_head_ok, [](const std::string& p) {
+                std::error_code vec;
+                return std::filesystem::exists(p, vec);
+            });
+            if (!dv.ok) {
+                std::fprintf(stderr, "strata generate: %s\n", dv.why.c_str());
+                return std::nullopt;
+            }
+            if (dv.packaged) std::fprintf(stderr, "strata generate: --draft dflash2: no draft vocabulary in the MTP folder: using the packaged default subset %s\n", dv.path.c_str());
+            vocab.file = dv.path;
+        }
+        o.mtp.clear();
+        vocab.solo = true;
+    }
+    return vocab;
+}
+
+struct ExpertRanking {
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    bool spill = false;
+    bool calibrated = false;
+};
+
+// Load the ranked layer/expert pairs before sizing the GPU cache. A uniform
+// profile may be replaced by a calibrated one for a supported model shape.
+static std::optional<ExpertRanking> load_expert_ranking(Options& o, const strata::core::ModelGeometry& g,
+                                                        int primary_device, const char* executable) {
+    ExpertRanking ranking;
+    auto& profile = ranking.pairs;
+    std::string err;
+    {
+        uint64_t kqp_vram_b = 0;
+        cudaDeviceProp kqp_dp{};
+        if (cudaGetDeviceProperties(&kqp_dp, primary_device) == cudaSuccess)
+            kqp_vram_b = (uint64_t) kqp_dp.totalGlobalMem;
+        if (strata::core::kqp_spill_enabled()) {
+            if (strata::core::kqp_spill_device_ok(spill_discrete_gpu(), kqp_vram_b)) {
+                ranking.spill = true;
+            } else {
+                std::fprintf(stderr, "strata generate: STRATA_KQP_SPILL=1 refused on non-discrete/0-VRAM device (keeping stock path)\n");
+            }
+        }
+    }
+    if (!o.expert_profile.empty()) {
+        int64_t pslots = 0;
+        if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return std::nullopt;
+        }
+        if (ranking.spill && !strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert)) {
+            ranking.calibrated = true;
+        }
+        if (ranking.spill && strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert) &&
+            g.n_layers == 40 && g.n_expert == 256) {
+            const std::string strp_path = strata::core::kqp_find_strp_profile(o.expert_profile, o.pack, executable);
+            if (!strp_path.empty()) {
+                std::vector<std::pair<int32_t, int32_t>> cal;
+                int64_t cslots = 0;
+                std::string cerr;
+                if (strata::core::read_expert_profile(strp_path, g.n_layers, g.n_expert, cal, cslots, cerr) && !cal.empty()) {
+                    profile.swap(cal);
+                    pslots = cslots;
+                    ranking.calibrated = true;
+                    std::fprintf(stderr, "strata generate: STRATA_KQP_SPILL=1: upgraded uniform expert profile -> calibrated STRP (%s)\n",
+                                 strp_path.c_str());
+                }
+            }
+        }
+        // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
+        // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
+        // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.
+        if (o.expert_cache == 0) o.expert_cache = -1;
+        // Multi-GPU: STRATA_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards
+        // compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window).  Of the first
+        // STRATA_PEER_HOT_AT (default 8700, ~ the primary's slots) ranks, every pair with floor((r+1)f) > floor(rf)
+        // moves to just after that point: the primary fills past them, the peer (which takes what the primary does
+        // not hold, in order) gets them first.
+        if (peer_on(o)) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
+            const char* ph = ::strata::program::RuntimeConfig::value("STRATA_PEER_HOT");
+            const double f = ph ? std::atof(ph) : 0.45;
+            const char* pa = ::strata::program::RuntimeConfig::value("STRATA_PEER_HOT_AT");
+            const size_t at = std::min(profile.size(), (size_t) (pa ? std::atoll(pa) : 8700));
+            if (f > 0.0 && f < 1.0 && at > 0) {
+                std::vector<std::pair<int32_t, int32_t>> keep, moved;
+                for (size_t r = 0; r < at; ++r) {
+                    const bool to_peer = (int64_t) ((double) (r + 1) * f) > (int64_t) ((double) r * f);
+                    (to_peer ? moved : keep).push_back(profile[r]);
+                }
+                const size_t n_moved = moved.size();
+                // the primary's share continues with the ranks after `at` until it is full; then the moved ones
+                std::vector<std::pair<int32_t, int32_t>> out;
+                out.reserve(profile.size());
+                out.insert(out.end(), keep.begin(), keep.end());
+                const size_t fill = std::min(profile.size(), at + n_moved);   // what the primary still takes
+                out.insert(out.end(), profile.begin() + (long) at, profile.begin() + (long) fill);
+                out.insert(out.end(), moved.begin(), moved.end());
+                out.insert(out.end(), profile.begin() + (long) fill, profile.end());
+                profile.swap(out);
+                std::fprintf(stderr, "strata generate: STRATA_PEER_HOT %.2f: %zu of the first %zu ranked pairs moved "
+                                     "behind rank %zu (the peer's)\n", f, n_moved, at, fill);
+            }
+        }
+        std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
+                     o.expert_profile.c_str(), profile.size(), (long long) pslots);
+    }
+    return ranking;
+}
+
+namespace kv_spill = strata::program::kv_auto_spill;
+
+// Estimate available memory after accounting for prompt buffers, drafters,
+// expert storage and the host pin ceiling. Call on the selected device.
+static kv_spill::AutoKvSpillInput estimate_kv_capacity(const Options& o, const LoadedModel& model,
+                                                       int primary_device, int64_t prompt_reserve_mib) {
+    const auto& g = model.metadata.geometry;
+    const auto& wt = model.weights;
+    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    const char* df2_e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2");
+    const bool df2_off = df2_e != nullptr && df2_e[0] == '0';
+    const bool batch_df2_want = !df2_off && o.draft == "dflash2" && !o.draft_auto &&
+                                o.batch >= 2 && o.serve;
+    const char* bme = ::strata::program::RuntimeConfig::value("STRATA_BATCH_MTP");
+    const bool bmtp_asked = o.batch_mtp || (bme != nullptr && bme[0] != '\0' && bme[0] != '0') || batch_df2_want;
+    const bool bmtp_want = bmtp_asked && o.batch >= 2 && o.serve &&
+                           o.spec >= 2 && (!o.mtp.empty() || batch_df2_want);
+    int ntok_est = 1;
+    if (bmtp_want) {
+        ntok_est = 2;
+        const char* bmw = ::strata::program::RuntimeConfig::value("STRATA_BATCH_MTP_WIDE");
+        const bool wide_req = batch_df2_want || (bmw != nullptr && bmw[0] != '\0' && bmw[0] != '0');
+        if (wide_req) ntok_est = (std::max)(2, (std::min)(o.spec, 8));
+    }
+    const char* kvg_ev = ::strata::program::RuntimeConfig::value("STRATA_KV_GROW");
+    const bool kv_grow_want = (kvg_ev != nullptr && kvg_ev[0] != '\0') ? (kvg_ev[0] != '0') : o.kv_grow;
+    const strata::kernels::QsaShapes qs = strata::core::qsa_shapes(g);
+    const int64_t sel_cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, qs);
+    bool any_remote = false;
+    for (const int rc : o.expert_cache_remote) any_remote = any_remote || rc > 0;
+
+    bool is_uma_or_metal = false;
+    cudaDeviceProp kas_prop{};
+    const bool have_kas_prop = (cudaGetDeviceProperties(&kas_prop, primary_device) == cudaSuccess);
+    if (!have_kas_prop) (void) cudaGetLastError();
+    if (have_kas_prop && kas_prop.integrated != 0) is_uma_or_metal = true;
+    const bool kv_grow_eff = kv_grow_want && o.kv_resident <= 0 &&
+                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 &&
+                             !any_remote && strata::core::vmm_available() &&
+                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+
+    int64_t kas_slot_kv_init = 0;
+    const char* skv_el_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_KV_ELASTIC");
+    const bool slot_kv_explicit = strata::core::slot_kv_elastic_parse(skv_el_env, kas_slot_kv_init);
+    const char* skv_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SHARED_KV_POOL");
+    const char* ske_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SLOT_KV_ELASTIC");
+    const char* kpk_env_pre = ::strata::program::RuntimeConfig::value("STRATA_KQP_PARALLEL_KV");
+    const bool kqp_cuda_24gb_skv_pre =
+        strata::core::kqp_parallel_active() && o.serve && o.batch >= 8 &&
+        have_kas_prop && (uint64_t) kas_prop.totalGlobalMem > 0 &&
+        (uint64_t) kas_prop.totalGlobalMem <= (26ULL << 30) &&
+        (skv_env_pre == nullptr || skv_env_pre[0] == '\0') &&
+        (ske_env_pre == nullptr || ske_env_pre[0] == '\0') &&
+        (kpk_env_pre == nullptr || kpk_env_pre[0] == '\0' || kpk_env_pre[0] != '0');
+    const bool kqp_skv_pre =
+        (strata::core::kqp_r9700_active() && strata::core::kqp_amd_batch() && o.batch >= 4 &&
+         !(skv_env_pre != nullptr && skv_env_pre[0] == '0')) ||
+        kqp_cuda_24gb_skv_pre;
+    const bool skv_pool_active = strata::core::shared_kv_pool_enabled() || kqp_skv_pre;
+    const char* auto_kv_env = ::strata::program::RuntimeConfig::value("STRATA_KV_AUTO_RESIDENT");
+    const bool kve3_explicit = strata::program::kve3_auto::enabled();
+
+    strata::program::kv_auto_spill::AutoKvSpillInput ki{};
+    ki.auto_enabled = kve3_explicit || strata::program::kv_auto_spill::auto_resident_enabled(auto_kv_env);
+    ki.is_unified_or_metal = is_uma_or_metal;
+    ki.single_gpu = o.peer_device < 0 && !any_remote;
+    ki.split_same = false;
+    ki.auto_cache = (o.expert_cache < 0);
+    ki.kv_grow_effective = kv_grow_eff;
+    ki.shared_kv_pool_active = skv_pool_active;
+    ki.slot_kv_elastic_active = slot_kv_explicit && !kve3_explicit;
+    ki.vram_elastic = o.vram_elastic;
+#if defined(__linux__)
+    {
+        const char* le = ::strata::program::RuntimeConfig::value("STRATA_KV_HOST_LAZY");
+        ki.lazy_host_supported = !(le != nullptr && le[0] == '0');
+        ki.lazy_host_explicit_on = (le != nullptr && le[0] == '1');
+    }
+#else
+    ki.lazy_host_supported = false;
+    ki.lazy_host_explicit_on = false;
+#endif
+    ki.batch = o.serve ? o.batch : 0;
+    ki.n_kv_sessions = 1 + (std::max)(0, ki.batch);
+    ki.batch_mtp = bmtp_want;
+    ki.ntok_per_slot = ntok_est;
+    ki.asked_kv_resident = o.kv_resident;
+    ki.kv_resident_min = strata::core::qsa_kv_resident_min();
+    ki.max_context = o.max_context;
+    ki.selection_cap = sel_cap;
+    ki.page_size = qs.page_size;
+    ki.n_qsa_layers = g.n_qsa_layers();
+    ki.kv_bytes_per_cell_per_layer = strata::program::kve3_auto::kv_bytes_per_cell_per_layer(
+        qs.n_head_kv, qs.head_dim,
+        strata::core::qsa_kv_q4(), strata::core::qsa_kv_hybrid(), strata::core::qsa_kv_int8());
+    ki.free_vram_before_sessions = (uint64_t) strata::core::device_free_bytes();
+
+    // Price post-session fixed VRAM (native head + MTP/DFlash2 weights/state/bind + reserve + late alloc + owned prefill).
+    uint64_t fixed_b = ((uint64_t) (std::max)(0, o.vram_reserve_mib) << 20);
+    const int64_t late_mib_est = strata::core::wddm_late_alloc_mib(
+        under_wddm() && spill_discrete_gpu(), strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+    fixed_b += (uint64_t) (std::max)(int64_t{0}, late_mib_est) << 20;
+    if (prompt_reserve_mib > 0) fixed_b += (uint64_t) prompt_reserve_mib << 20;
+    if (!o.native_head_shards.empty()) {
+        const strata::core::WeightRef* wo = wt.find("output.weight");
+        const uint64_t nv = wo != nullptr ? (uint64_t) wo->ne1 : (uint64_t) (std::max)(int64_t{0}, g.n_vocab);
+        fixed_b += nv * (uint64_t) (g.n_embd / 256) * 210ull;
+    }
+    const strata::kernels::cpu::ExpertLayout& elay = strata::kernels::cpu::expert_layout();
+    if (!o.mtp.empty()) {
+        uint64_t f1 = 0, f2 = 0;
+        const bool ok1 = strata::PackFile::size_of(o.mtp + "/dense.bin", f1);
+        const bool ok2 = strata::PackFile::size_of(o.mtp + "/experts.bin", f2);
+        const uint64_t mtp_wt = (ok1 && ok2 && f2 <= UINT64_MAX - f1 && (f1 + f2) > 0)
+            ? (f1 + f2)
+            : (uint64_t) g.n_expert * (uint64_t) elay.max_blob + (96ull << 20);
+        fixed_b += mtp_wt + (160ull << 20);
+        if (bmtp_want && !batch_df2_want) fixed_b += (uint64_t) ki.batch * (96ull << 20);
+    } else if (o.draft == "dflash2" && !o.draft_model.empty()) {
+        std::error_code df_ec;
+        const uint64_t df_pack = (uint64_t) std::filesystem::file_size(o.draft_model, df_ec);
+        fixed_b += (df_ec ? (480ull << 20) : df_pack) + (256ull << 20);
+        if (batch_df2_want) fixed_b += (uint64_t) ki.batch * (96ull << 20);
+    }
+    ki.non_session_fixed_vram = fixed_b;
+
+    // Price 100% expert residency matching auto_cache's per-layer/Q4S slot sizing.
+    ki.total_experts = g.n_layers * g.n_expert;
+    const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
+    uint64_t avg_b = max_b;
+    uint64_t exp_total = (uint64_t) (std::max)(int64_t{0}, ki.total_experts) * max_b;
+    if (native_pack && g.n_layers > 0 && g.n_expert > 0) {
+        uint64_t sum_b = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            sum_b += (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
+        avg_b = sum_b / (uint64_t) g.n_layers;
+        exp_total = sum_b * (uint64_t) g.n_expert;
+    }
+    ki.avg_expert_blob = avg_b;
+    ki.experts_all_bytes = exp_total;
+
+    // Host pinned RAM safety gate (Linux cgroup v1/v2, Windows commit & WDDM DXGI, Linux AMDGPU ttm.pages_limit).
+    strata::core::detail::HostMemory hm{};
+    if (strata::core::detail::host_available_memory(hm)) {
+        ki.host_ceiling.host_mem_known = true;
+        ki.host_ceiling.avail_host_ram = hm.available;
+        ki.host_ceiling.commit_avail = hm.commit;
+        ki.host_ceiling.total_phys_ram = strata::platform::total_physical_memory();
+        uint64_t later = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            later += (uint64_t) g.n_expert * (!elay.native || (size_t) l < elay.bytes.size() ? elay.blob_bytes(l) : elay.max_blob);
+        if (o.prompt_cache > 0 && o.conversation_cache_mib > 0)
+            later += (uint64_t) o.conversation_cache_mib << 20;
+        ki.host_ceiling.later_host_bytes = later;
+    }
+#if defined(_WIN32)
+    ki.host_ceiling.is_windows = true;
+    if (have_kas_prop) {
+        uint64_t w_bud = 0, w_use = 0;
+        std::string w_err;
+        if (strata::platform::gpu_shared_memory_budget(kas_prop.luid, w_bud, w_use, w_err)) {
+            ki.host_ceiling.wddm_shared_budget = w_bud;
+            ki.host_ceiling.wddm_shared_usage = w_use;
+        }
+    }
+#endif
+    const char* re_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_RAM_RESERVE_GIB");
+    if (re_env != nullptr && re_env[0] != '\0')
+        ki.host_ceiling.os_reserve_bytes = (uint64_t) ((std::max)(0.0, std::atof(re_env)) * 1073741824.0);
+
+    return ki;
+}
+
+// Probe candidate sizes with the same scratch sharing rules as the real
+// session. Restore the process setting before applying the chosen policy.
+static kv_spill::AutoKvSpillResult plan_kv_residency(const Options& o, const ModelMetadata& model,
+                                                      const kv_spill::AutoKvSpillInput& ki) {
+    const auto& g = model.geometry;
+    const int64_t K = model.experts_per_token;
+    // Price batch slots with slim sharing when auto slot_slim will be active (exact match to slot allocation below).
+    const char* slim_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SLOT_SLIM");
+    const bool bds_env_pre = strata::program::batch_direct_slot::env_enabled(
+        ::strata::program::RuntimeConfig::value("STRATA_BATCH_DIRECT_SLOT"));
+    const bool slim_eff_pre = strata::program::slot_slim_enabled(slim_env_pre) ||
+                              ((slim_env_pre == nullptr || slim_env_pre[0] == '\0') && !bds_env_pre && ki.batch >= 2);
+    strata::core::QsaState dummy_rope{};
+    strata::core::SharedKvSessionConfig slim_probe{};
+    slim_probe.share_rope_from = &dummy_rope;
+    slim_probe.borrow_scratch = true;
+
+    const int64_t saved_kv_res = strata::core::qsa_kv_resident();
+    const auto kplan = strata::program::kv_auto_spill::plan_auto_kv_spill(ki, [&](int64_t cand) -> uint64_t {
+        strata::core::qsa_set_kv_resident(cand);
+        const uint64_t main_b = strata::core::session_bytes(g, o.max_context, K, 0, -1, nullptr);
+        if (ki.batch < 2) return main_b;
+        const uint64_t slot_b = strata::core::session_bytes(
+            g, o.max_context, K, 0, -1, slim_eff_pre ? &slim_probe : nullptr);
+        return main_b + (uint64_t) ki.batch * slot_b;
+    });
+    strata::core::qsa_set_kv_resident(saved_kv_res);
+    return kplan;
+}
+
+// Preserve the requested layout when the host cannot back the spill.
+static void apply_kv_residency(Options& o, const kv_spill::AutoKvSpillInput& ki,
+                               const kv_spill::AutoKvSpillResult& kplan) {
+    if (kplan.lifted_explicit || kplan.auto_enabled) {
+        const int64_t prev_kv = o.kv_resident;
+        o.kv_resident = kplan.chosen_kv_resident;
+        strata::core::qsa_set_kv_resident(o.kv_resident);
+        if (kplan.disable_kv_grow) o.kv_grow = false;
+        if (kplan.enable_lazy_host) strata::core::qsa_set_kv_host_lazy(true);
+        if (kplan.lifted_explicit) {
+            std::fprintf(stderr, "strata generate: auto KV-spill: lifted --kv-resident %lld -> %lld "
+                                 "cells so batched QSA stream_opt stays active\n",
+                         (long long) prev_kv, (long long) o.kv_resident);
+        } else {
+            std::fprintf(stderr, "strata generate: auto KV-spill: --kv-resident %lld of %lld "
+                                 "cells (%s, %d session%s, freed %.2f GiB VRAM -> est. %lld -> %lld/%lld experts, "
+                                 "%.2f GiB host RAM%s; STRATA_KV_AUTO_RESIDENT=0 disables)\n",
+                         (long long) o.kv_resident, (long long) o.max_context, kplan.reason,
+                         ki.n_kv_sessions, ki.n_kv_sessions == 1 ? "" : "s",
+                         (double) kplan.vram_saved_bytes / 1073741824.0,
+                         (long long) kplan.full_kv_expert_slots, (long long) kplan.chosen_expert_slots,
+                         (long long) ki.total_experts, (double) kplan.host_kv_startup_bytes / 1073741824.0,
+                         kplan.enable_lazy_host ? " lazy-pinned" : "");
+        }
+    } else if (std::strcmp(kplan.reason, "host_ram_insufficient") == 0 && ki.auto_enabled) {
+        std::fprintf(stderr, "strata generate: auto KV-spill: keeping full KV in VRAM "
+                             "(host pin ceiling %.2f GiB < %.2f GiB needed for %d session%s)\n",
+                     (double) kplan.host_pin_ceiling_bytes / 1073741824.0,
+                     (double) kplan.host_kv_startup_bytes / 1073741824.0,
+                     ki.n_kv_sessions, ki.n_kv_sessions == 1 ? "" : "s");
+    }
+}
+
 // Build the per-session cache and verifier around the loaded model, then serve
 // stdin commands. The caller retains all process-wide registrations.
 static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cuda_provider::DeviceProviders& cuda_providers,
@@ -6527,42 +6893,12 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
         strata::core::Verifier::set_commit_async(!multi_gpu || split_async);   // see Verifier::set_commit_async
         strata::core::Verifier::set_split_commit_async(split_async);
     }
-    // --draft-fallback none: the MTP layer is not loaded and every "is there an MTP" test below sees --mtp as absent; DFlash2 drafts alone.  The draft
-    // vocabulary file is taken from the --mtp directory first.  Anything DFlash2 cannot do here is an error at start (below), never a silent MTP.
-    bool df2_solo = false;
-    std::string df2_vocab_file;
+    const auto vocabulary = prepare_draft_vocabulary(o);
+    if (!vocabulary) return 2;
+    bool df2_solo = vocabulary->solo;
     auto df2_vocab_path = [&]() -> std::string {   // the draft vocabulary file DFlash2 binds its head from
-        return df2_solo ? df2_vocab_file : o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab;
+        return df2_solo ? vocabulary->file : o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab;
     };
-    if (o.draft == "dflash2" && o.draft_auto && o.draft_fallback == "none") {
-        std::fprintf(stderr, "strata generate: --draft auto keeps both drafters (a request picks one); --draft-fallback none is for --draft dflash2\n");
-        return 2;
-    }
-    if (o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp") {   // (unset or none)
-        const bool native_head = strata::core::Dflash2Drafter::head_native();
-        if ((!native_head && (o.mtp.empty() && o.mtp_draft_vocab.empty())) || o.spec < 2 || o.draft_model.empty()) {   // --mtp-draft-vocab FILE (or STRATA_DF2_HEAD=native) needs no MTP folder
-            std::fprintf(stderr, "strata generate: --draft dflash2 drafts without the MTP layer (--draft-fallback mtp loads it too) and needs --draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR, for DIR/draft_vocab.bin)\n");
-            return 2;
-        }
-        if (!strata::core::Dflash2Drafter::head_native()) {   // without the vocabulary subset the DFlash2 would run its head over all of the target's rows (+0.7 ms a round measured on Metal) without a word.
-            // Metal alone has a packaged default subset to fall back to (the Mac's MTP folder is empty by design); everywhere else a missing file is the error.
-            std::string packaged;
-            bool whole_head_ok = false;
-            const strata::spec::Df2Vocab dv = strata::spec::df2_vocab_resolve(o.mtp, o.mtp_draft_vocab, packaged, whole_head_ok, [](const std::string& p) {
-                std::error_code vec;
-                return std::filesystem::exists(p, vec);
-            });
-            if (!dv.ok) {
-                std::fprintf(stderr, "strata generate: %s\n", dv.why.c_str());
-                return 2;
-            }
-            if (dv.packaged) std::fprintf(stderr, "strata generate: --draft dflash2: no draft vocabulary in the MTP folder: using the packaged default subset %s\n", dv.path.c_str());
-            df2_vocab_file = dv.path;
-        }
-        o.mtp.clear();
-        df2_solo = true;
-    }
-    // Pipeline windows overlap different layer stages, which Lite never creates.
     if (o.pipeline_requested)
         std::fprintf(stderr, "strata: Lite ignores --pipeline-windows on one GPU\n");
     // Shared request handlers still take a stage list. Lite runs all layers on the primary device.
@@ -6571,84 +6907,11 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
     constexpr bool mtp_first = false;
     constexpr bool df2_first = false;
 
-    std::vector<std::pair<int32_t, int32_t>> profile;
-    bool kqp_spill_on = false;
-    bool kqp_spill_calibrated_strp = false;
-    {
-        uint64_t kqp_vram_b = 0;
-        cudaDeviceProp kqp_dp{};
-        if (cudaGetDeviceProperties(&kqp_dp, primary_device) == cudaSuccess)
-            kqp_vram_b = (uint64_t) kqp_dp.totalGlobalMem;
-        if (strata::core::kqp_spill_enabled()) {
-            if (strata::core::kqp_spill_device_ok(spill_discrete_gpu(), kqp_vram_b)) {
-                kqp_spill_on = true;
-            } else {
-                std::fprintf(stderr, "strata generate: STRATA_KQP_SPILL=1 refused on non-discrete/0-VRAM device (keeping stock path)\n");
-            }
-        }
-    }
-    if (!o.expert_profile.empty()) {
-        int64_t pslots = 0;
-        if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
-        }
-        if (kqp_spill_on && !strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert)) {
-            kqp_spill_calibrated_strp = true;
-        }
-        if (kqp_spill_on && strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert) &&
-            g.n_layers == 40 && g.n_expert == 256) {
-            const std::string strp_path = strata::core::kqp_find_strp_profile(o.expert_profile, o.pack, argc > 0 && argv[0] ? argv[0] : "");
-            if (!strp_path.empty()) {
-                std::vector<std::pair<int32_t, int32_t>> cal;
-                int64_t cslots = 0;
-                std::string cerr;
-                if (strata::core::read_expert_profile(strp_path, g.n_layers, g.n_expert, cal, cslots, cerr) && !cal.empty()) {
-                    profile.swap(cal);
-                    pslots = cslots;
-                    kqp_spill_calibrated_strp = true;
-                    std::fprintf(stderr, "strata generate: STRATA_KQP_SPILL=1: upgraded uniform expert profile -> calibrated STRP (%s)\n",
-                                 strp_path.c_str());
-                }
-            }
-        }
-        // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
-        // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
-        // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.
-        if (o.expert_cache == 0) o.expert_cache = -1;
-        // Multi-GPU: STRATA_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards
-        // compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window).  Of the first
-        // STRATA_PEER_HOT_AT (default 8700, ~ the primary's slots) ranks, every pair with floor((r+1)f) > floor(rf)
-        // moves to just after that point: the primary fills past them, the peer (which takes what the primary does
-        // not hold, in order) gets them first.
-        if (peer_on(o)) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
-            const char* ph = ::strata::program::RuntimeConfig::value("STRATA_PEER_HOT");
-            const double f = ph ? std::atof(ph) : 0.45;
-            const char* pa = ::strata::program::RuntimeConfig::value("STRATA_PEER_HOT_AT");
-            const size_t at = std::min(profile.size(), (size_t) (pa ? std::atoll(pa) : 8700));
-            if (f > 0.0 && f < 1.0 && at > 0) {
-                std::vector<std::pair<int32_t, int32_t>> keep, moved;
-                for (size_t r = 0; r < at; ++r) {
-                    const bool to_peer = (int64_t) ((double) (r + 1) * f) > (int64_t) ((double) r * f);
-                    (to_peer ? moved : keep).push_back(profile[r]);
-                }
-                const size_t n_moved = moved.size();
-                // the primary's share continues with the ranks after `at` until it is full; then the moved ones
-                std::vector<std::pair<int32_t, int32_t>> out;
-                out.reserve(profile.size());
-                out.insert(out.end(), keep.begin(), keep.end());
-                const size_t fill = std::min(profile.size(), at + n_moved);   // what the primary still takes
-                out.insert(out.end(), profile.begin() + (long) at, profile.begin() + (long) fill);
-                out.insert(out.end(), moved.begin(), moved.end());
-                out.insert(out.end(), profile.begin() + (long) fill, profile.end());
-                profile.swap(out);
-                std::fprintf(stderr, "strata generate: STRATA_PEER_HOT %.2f: %zu of the first %zu ranked pairs moved "
-                                     "behind rank %zu (the peer's)\n", f, n_moved, at, fill);
-            }
-        }
-        std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
-                     o.expert_profile.c_str(), profile.size(), (long long) pslots);
-    }
+    auto ranking = load_expert_ranking(o, g, primary_device, argc > 0 && argv[0] ? argv[0] : "");
+    if (!ranking) return 1;
+    auto& profile = ranking->pairs;
+    const bool kqp_spill_on = ranking->spill;
+    const bool kqp_spill_calibrated_strp = ranking->calibrated;
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
@@ -6658,228 +6921,13 @@ static int serve_loaded_model(Options& o, const DevicePlan& devices, strata::cud
     if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
     const int64_t prompt_reserve_mib =
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-    // Universal Automatic VRAM->RAM KV Spill & Multi-Slot (C8/C16/C32) Hot-MoE-Expert Protection (zero env vars).
-    // Opt-out via STRATA_KV_AUTO_RESIDENT=0; legacy STRATA_KV_EXPERT_BALANCE=1 also honored.
     {
-        const strata::core::OnDevice on0_kas(primary_device);
-        const int64_t hi0_kas = -1;
-        const char* df2_e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2");
-        const bool df2_off = df2_e != nullptr && df2_e[0] == '0';
-        const bool batch_df2_want = !df2_off && o.draft == "dflash2" && !o.draft_auto &&
-                                    o.batch >= 2 && o.serve && !split_same;
-        const char* bme = ::strata::program::RuntimeConfig::value("STRATA_BATCH_MTP");
-        const bool bmtp_asked = o.batch_mtp || (bme != nullptr && bme[0] != '\0' && bme[0] != '0') || batch_df2_want;
-        const bool bmtp_want = bmtp_asked && o.batch >= 2 && o.serve && !split_same &&
-                               o.spec >= 2 && (!o.mtp.empty() || batch_df2_want);
-        int ntok_est = 1;
-        if (bmtp_want) {
-            ntok_est = 2;
-            const char* bmw = ::strata::program::RuntimeConfig::value("STRATA_BATCH_MTP_WIDE");
-            const bool wide_req = batch_df2_want || (bmw != nullptr && bmw[0] != '\0' && bmw[0] != '0');
-            if (wide_req) ntok_est = (std::max)(2, (std::min)(o.spec, 8));
-        }
-        const char* kvg_ev = ::strata::program::RuntimeConfig::value("STRATA_KV_GROW");
-        const bool kv_grow_want = (kvg_ev != nullptr && kvg_ev[0] != '\0') ? (kvg_ev[0] != '0') : o.kv_grow;
-        const strata::kernels::QsaShapes qs = strata::core::qsa_shapes(g);
-        const int64_t sel_cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, qs);
-        bool any_remote = false;
-        for (const int rc : o.expert_cache_remote) any_remote = any_remote || rc > 0;
-
-        bool is_uma_or_metal = false;
-        cudaDeviceProp kas_prop{};
-        const bool have_kas_prop = (cudaGetDeviceProperties(&kas_prop, primary_device) == cudaSuccess);
-        if (!have_kas_prop) (void) cudaGetLastError();
-        if (have_kas_prop && kas_prop.integrated != 0) is_uma_or_metal = true;
-        const bool kv_grow_eff = kv_grow_want && !multi_gpu && o.kv_resident <= 0 &&
-                                 !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 &&
-                                 !any_remote && strata::core::vmm_available() &&
-                                 o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
-
-        int64_t kas_slot_kv_init = 0;
-        const char* skv_el_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_KV_ELASTIC");
-        const bool slot_kv_explicit = strata::core::slot_kv_elastic_parse(skv_el_env, kas_slot_kv_init);
-        const char* skv_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SHARED_KV_POOL");
-        const char* ske_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SLOT_KV_ELASTIC");
-        const char* kpk_env_pre = ::strata::program::RuntimeConfig::value("STRATA_KQP_PARALLEL_KV");
-        const bool kqp_cuda_24gb_skv_pre =
-            strata::core::kqp_parallel_active() && !multi_gpu && o.serve && o.batch >= 8 &&
-            have_kas_prop && (uint64_t) kas_prop.totalGlobalMem > 0 &&
-            (uint64_t) kas_prop.totalGlobalMem <= (26ULL << 30) &&
-            (skv_env_pre == nullptr || skv_env_pre[0] == '\0') &&
-            (ske_env_pre == nullptr || ske_env_pre[0] == '\0') &&
-            (kpk_env_pre == nullptr || kpk_env_pre[0] == '\0' || kpk_env_pre[0] != '0');
-        const bool kqp_skv_pre =
-            (strata::core::kqp_r9700_active() && strata::core::kqp_amd_batch() && o.batch >= 4 &&
-             !(skv_env_pre != nullptr && skv_env_pre[0] == '0')) ||
-            kqp_cuda_24gb_skv_pre;
-        const bool skv_pool_active = strata::core::shared_kv_pool_enabled() || kqp_skv_pre;
-        const char* auto_kv_env = ::strata::program::RuntimeConfig::value("STRATA_KV_AUTO_RESIDENT");
-        const bool kve3_explicit = strata::program::kve3_auto::enabled();
-
-        strata::program::kv_auto_spill::AutoKvSpillInput ki{};
-        ki.auto_enabled = kve3_explicit || strata::program::kv_auto_spill::auto_resident_enabled(auto_kv_env);
-        ki.is_unified_or_metal = is_uma_or_metal;
-        ki.single_gpu = !multi_gpu && stages.empty() && o.peer_device < 0 && !any_remote;
-        ki.split_same = split_same;
-        ki.auto_cache = (o.expert_cache < 0);
-        ki.kv_grow_effective = kv_grow_eff;
-        ki.shared_kv_pool_active = skv_pool_active;
-        ki.slot_kv_elastic_active = slot_kv_explicit && !kve3_explicit;
-        ki.vram_elastic = o.vram_elastic;
-#if defined(__linux__)
-        {
-            const char* le = ::strata::program::RuntimeConfig::value("STRATA_KV_HOST_LAZY");
-            ki.lazy_host_supported = !(le != nullptr && le[0] == '0');
-            ki.lazy_host_explicit_on = (le != nullptr && le[0] == '1');
-        }
-#else
-        ki.lazy_host_supported = false;
-        ki.lazy_host_explicit_on = false;
-#endif
-        ki.batch = o.serve ? o.batch : 0;
-        ki.n_kv_sessions = 1 + (std::max)(0, ki.batch);
-        ki.batch_mtp = bmtp_want;
-        ki.ntok_per_slot = ntok_est;
-        ki.asked_kv_resident = o.kv_resident;
-        ki.kv_resident_min = strata::core::qsa_kv_resident_min();
-        ki.max_context = o.max_context;
-        ki.selection_cap = sel_cap;
-        ki.page_size = qs.page_size;
-        ki.n_qsa_layers = g.n_qsa_layers();
-        ki.kv_bytes_per_cell_per_layer = strata::program::kve3_auto::kv_bytes_per_cell_per_layer(
-            qs.n_head_kv, qs.head_dim,
-            strata::core::qsa_kv_q4(), strata::core::qsa_kv_hybrid(), strata::core::qsa_kv_int8());
-        ki.free_vram_before_sessions = (uint64_t) strata::core::device_free_bytes();
-
-        // Price post-session fixed VRAM (native head + MTP/DFlash2 weights/state/bind + reserve + late alloc + owned prefill).
-        uint64_t fixed_b = ((uint64_t) (std::max)(0, o.vram_reserve_mib) << 20);
-        const int64_t late_mib_est = strata::core::wddm_late_alloc_mib(
-            under_wddm() && spill_discrete_gpu(), strata::qwen_defaults_026(), strata::core::kLateAllocMib);
-        fixed_b += (uint64_t) (std::max)(int64_t{0}, late_mib_est) << 20;
-        if (!pf_borrow && prompt_reserve_mib > 0) fixed_b += (uint64_t) prompt_reserve_mib << 20;
-        if (!o.native_head_shards.empty()) {
-            const strata::core::WeightRef* wo = wt.find("output.weight");
-            const uint64_t nv = wo != nullptr ? (uint64_t) wo->ne1 : (uint64_t) (std::max)(int64_t{0}, g.n_vocab);
-            fixed_b += nv * (uint64_t) (g.n_embd / 256) * 210ull;
-        }
-        const strata::kernels::cpu::ExpertLayout& elay = strata::kernels::cpu::expert_layout();
-        if (!o.mtp.empty()) {
-            uint64_t f1 = 0, f2 = 0;
-            const bool ok1 = strata::PackFile::size_of(o.mtp + "/dense.bin", f1);
-            const bool ok2 = strata::PackFile::size_of(o.mtp + "/experts.bin", f2);
-            const uint64_t mtp_wt = (ok1 && ok2 && f2 <= UINT64_MAX - f1 && (f1 + f2) > 0)
-                ? (f1 + f2)
-                : (uint64_t) g.n_expert * (uint64_t) elay.max_blob + (96ull << 20);
-            fixed_b += mtp_wt + (160ull << 20);
-            if (bmtp_want && !batch_df2_want) fixed_b += (uint64_t) ki.batch * (96ull << 20);
-        } else if (o.draft == "dflash2" && !o.draft_model.empty()) {
-            std::error_code df_ec;
-            const uint64_t df_pack = (uint64_t) std::filesystem::file_size(o.draft_model, df_ec);
-            fixed_b += (df_ec ? (480ull << 20) : df_pack) + (256ull << 20);
-            if (batch_df2_want) fixed_b += (uint64_t) ki.batch * (96ull << 20);
-        }
-        ki.non_session_fixed_vram = fixed_b;
-
-        // Price 100% expert residency matching auto_cache's per-layer/Q4S slot sizing.
-        ki.total_experts = g.n_layers * g.n_expert;
-        const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
-        uint64_t avg_b = max_b;
-        uint64_t exp_total = (uint64_t) (std::max)(int64_t{0}, ki.total_experts) * max_b;
-        if (native_pack && g.n_layers > 0 && g.n_expert > 0) {
-            uint64_t sum_b = 0;
-            for (int64_t l = 0; l < g.n_layers; ++l)
-                sum_b += (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
-            avg_b = sum_b / (uint64_t) g.n_layers;
-            exp_total = sum_b * (uint64_t) g.n_expert;
-        }
-        ki.avg_expert_blob = avg_b;
-        ki.experts_all_bytes = exp_total;
-
-        // Host pinned RAM safety gate (Linux cgroup v1/v2, Windows commit & WDDM DXGI, Linux AMDGPU ttm.pages_limit).
-        strata::core::detail::HostMemory hm{};
-        if (strata::core::detail::host_available_memory(hm)) {
-            ki.host_ceiling.host_mem_known = true;
-            ki.host_ceiling.avail_host_ram = hm.available;
-            ki.host_ceiling.commit_avail = hm.commit;
-            ki.host_ceiling.total_phys_ram = strata::platform::total_physical_memory();
-            uint64_t later = 0;
-            for (int64_t l = 0; l < g.n_layers; ++l)
-                later += (uint64_t) g.n_expert * (!elay.native || (size_t) l < elay.bytes.size() ? elay.blob_bytes(l) : elay.max_blob);
-            if (o.prompt_cache > 0 && o.conversation_cache_mib > 0)
-                later += (uint64_t) o.conversation_cache_mib << 20;
-            ki.host_ceiling.later_host_bytes = later;
-        }
-#if defined(_WIN32)
-        ki.host_ceiling.is_windows = true;
-        if (have_kas_prop) {
-            uint64_t w_bud = 0, w_use = 0;
-            std::string w_err;
-            if (strata::platform::gpu_shared_memory_budget(kas_prop.luid, w_bud, w_use, w_err)) {
-                ki.host_ceiling.wddm_shared_budget = w_bud;
-                ki.host_ceiling.wddm_shared_usage = w_use;
-            }
-        }
-#endif
-        const char* re_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_RAM_RESERVE_GIB");
-        if (re_env != nullptr && re_env[0] != '\0')
-            ki.host_ceiling.os_reserve_bytes = (uint64_t) ((std::max)(0.0, std::atof(re_env)) * 1073741824.0);
-
-        // Price batch slots with slim sharing when auto slot_slim will be active (exact match to slot allocation below).
-        const char* slim_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SLOT_SLIM");
-        const bool bds_env_pre = strata::program::batch_direct_slot::env_enabled(
-            ::strata::program::RuntimeConfig::value("STRATA_BATCH_DIRECT_SLOT"));
-        const bool slim_eff_pre = strata::program::slot_slim_enabled(slim_env_pre) ||
-                                  ((slim_env_pre == nullptr || slim_env_pre[0] == '\0') && !bds_env_pre && ki.batch >= 2);
-        strata::core::QsaState dummy_rope{};
-        strata::core::SharedKvSessionConfig slim_probe{};
-        slim_probe.share_rope_from = &dummy_rope;
-        slim_probe.borrow_scratch = true;
-
-        const int64_t saved_kv_res = strata::core::qsa_kv_resident();
-        const auto kplan = strata::program::kv_auto_spill::plan_auto_kv_spill(ki, [&](int64_t cand) -> uint64_t {
-            strata::core::qsa_set_kv_resident(cand);
-            const uint64_t main_b = strata::core::session_bytes(g, o.max_context, K, 0, hi0_kas, nullptr);
-            if (ki.batch < 2) return main_b;
-            const uint64_t slot_b = strata::core::session_bytes(
-                g, o.max_context, K, 0, hi0_kas, slim_eff_pre ? &slim_probe : nullptr);
-            return main_b + (uint64_t) ki.batch * slot_b;
-        });
-        strata::core::qsa_set_kv_resident(saved_kv_res);
-
-        if (kplan.lifted_explicit || kplan.auto_enabled) {
-            const int64_t prev_kv = o.kv_resident;
-            o.kv_resident = kplan.chosen_kv_resident;
-            strata::core::qsa_set_kv_resident(o.kv_resident);
-            if (kplan.disable_kv_grow) o.kv_grow = false;
-            if (kplan.enable_lazy_host) strata::core::qsa_set_kv_host_lazy(true);
-            if (kplan.lifted_explicit) {
-                std::fprintf(stderr, "strata generate: auto KV-spill: lifted --kv-resident %lld -> %lld "
-                                     "cells so batched QSA stream_opt stays active\n",
-                             (long long) prev_kv, (long long) o.kv_resident);
-            } else {
-                std::fprintf(stderr, "strata generate: auto KV-spill: --kv-resident %lld of %lld "
-                                     "cells (%s, %d session%s, freed %.2f GiB VRAM -> est. %lld -> %lld/%lld experts, "
-                                     "%.2f GiB host RAM%s; STRATA_KV_AUTO_RESIDENT=0 disables)\n",
-                             (long long) o.kv_resident, (long long) o.max_context, kplan.reason,
-                             ki.n_kv_sessions, ki.n_kv_sessions == 1 ? "" : "s",
-                             (double) kplan.vram_saved_bytes / 1073741824.0,
-                             (long long) kplan.full_kv_expert_slots, (long long) kplan.chosen_expert_slots,
-                             (long long) ki.total_experts, (double) kplan.host_kv_startup_bytes / 1073741824.0,
-                             kplan.enable_lazy_host ? " lazy-pinned" : "");
-            }
-        } else if (std::strcmp(kplan.reason, "host_ram_insufficient") == 0 && ki.auto_enabled) {
-            std::fprintf(stderr, "strata generate: auto KV-spill: keeping full KV in VRAM "
-                                 "(host pin ceiling %.2f GiB < %.2f GiB needed for %d session%s)\n",
-                         (double) kplan.host_pin_ceiling_bytes / 1073741824.0,
-                         (double) kplan.host_kv_startup_bytes / 1073741824.0,
-                         ki.n_kv_sessions, ki.n_kv_sessions == 1 ? "" : "s");
-        }
+        const strata::core::OnDevice on(primary_device);
+        const auto capacity = estimate_kv_capacity(o, model, primary_device, prompt_reserve_mib);
+        const auto residency = plan_kv_residency(o, model.metadata, capacity);
+        apply_kv_residency(o, capacity, residency);
     }
 
-    // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
-    // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
-    // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
-    // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
     std::vector<std::shared_ptr<strata::core::SharedKvArena>> shared_kv_arenas;
     uint64_t kqp_dev0_vram_bytes = 0;
     auto kqp_cuda_24gb_skv_on = [&]() -> bool {
